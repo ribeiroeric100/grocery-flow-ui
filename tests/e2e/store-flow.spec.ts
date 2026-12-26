@@ -93,21 +93,11 @@ test("site agrupa os dias úteis e mantém sábado e domingo separados", async (
   await expect(schedule.locator("span")).toHaveCount(3);
 });
 
-test("cliente retorna do WhatsApp à confirmação sem cair em uma aba em branco", async ({
-  page,
-}) => {
-  await page
-    .context()
-    .route("https://wa.me/**", (route) =>
-      route.fulfill({ status: 200, body: "WhatsApp test target" }),
-    );
+test("cliente escolhe entre baixar a imagem ou abrir o WhatsApp com texto", async ({ page }) => {
   await addProductAndOpenCheckout(page);
   await fillCheckout(page);
 
   await page.getByRole("button", { name: /Confirmar pedido/ }).click();
-  await expect(page).toHaveURL(/^https:\/\/wa\.me\/15551234567/);
-  const message = getWhatsAppMessage(page.url());
-  await page.goBack();
   await expect(page).toHaveURL(/\/pedido-confirmado$/);
   await expect(page.getByRole("heading", { name: "Pedido registrado com sucesso!" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Voltar ao site" })).toBeVisible();
@@ -123,6 +113,9 @@ test("cliente retorna do WhatsApp à confirmação sem cair em uma aba em branco
     "download",
     /^pedido-VM-.*\.png$/,
   );
+  const whatsappLink = page.getByRole("link", { name: "Abrir WhatsApp com texto do pedido" });
+  await expect(whatsappLink).toHaveAttribute("href", /^https:\/\/wa\.me\/15551234567/);
+  const message = getWhatsAppMessage((await whatsappLink.getAttribute("href")) ?? "");
   expect(message).toMatch(/^\*NOVO PEDIDO - VERDEMAR\*\nPedido VM-/);
   expect(message).toContain("*ITENS*\n1x Refrigerante E2E — R$ 5,25");
   expect(message).toContain("Subtotal: R$ 5,25");
@@ -133,19 +126,15 @@ test("cliente retorna do WhatsApp à confirmação sem cair em uma aba em branco
 });
 
 test("mensagem do WhatsApp informa o cupom e o desconto usados", async ({ page }) => {
-  await page
-    .context()
-    .route("https://wa.me/**", (route) =>
-      route.fulfill({ status: 200, body: "WhatsApp test target" }),
-    );
   await addProductAndOpenCheckout(page, "E2E10");
   await fillCheckout(page);
 
   await page.getByRole("button", { name: /Confirmar pedido/ }).click();
-  await expect(page).toHaveURL(/^https:\/\/wa\.me\/15551234567/);
-  const message = getWhatsAppMessage(page.url());
-  await page.goBack();
-  await expect(page.getByRole("heading", { name: "Pedido registrado com sucesso!" })).toBeVisible();
+  await expect(page).toHaveURL(/\/pedido-confirmado$/);
+  const whatsappHref = await page
+    .getByRole("link", { name: "Abrir WhatsApp com texto do pedido" })
+    .getAttribute("href");
+  const message = getWhatsAppMessage(whatsappHref ?? "");
 
   expect(message).toContain("Subtotal: R$ 5,25");
   expect(message).toContain("Cupom E2E10: -R$ 0,52");
@@ -178,11 +167,6 @@ test("cupom de categoria desconta apenas os produtos elegíveis", async ({ page,
 });
 
 test("pedido para retirada informa troco no WhatsApp sem endereço", async ({ page }) => {
-  await page
-    .context()
-    .route("https://wa.me/**", (route) =>
-      route.fulfill({ status: 200, body: "WhatsApp test target" }),
-    );
   await addProductAndOpenCheckout(page);
   await fillCheckout(page);
   await page.getByRole("button", { name: "Buscar na loja" }).click();
@@ -191,9 +175,11 @@ test("pedido para retirada informa troco no WhatsApp sem endereço", async ({ pa
   await page.getByLabel("Troco para quanto?").fill("100");
 
   await page.getByRole("button", { name: /Confirmar pedido/ }).click();
-  await expect(page).toHaveURL(/^https:\/\/wa\.me\/15551234567/);
-  const message = getWhatsAppMessage(page.url());
-  await page.goBack();
+  await expect(page).toHaveURL(/\/pedido-confirmado$/);
+  const whatsappHref = await page
+    .getByRole("link", { name: "Abrir WhatsApp com texto do pedido" })
+    .getAttribute("href");
+  const message = getWhatsAppMessage(whatsappHref ?? "");
   await expect(page.getByRole("heading", { name: "Pedido registrado com sucesso!" })).toBeVisible();
   await expect(page.getByText("Retirada na loja").first()).toBeVisible();
   expect(message).toContain("*ENTREGA*\nCliente de Teste\nRetirada na loja");
@@ -202,54 +188,39 @@ test("pedido para retirada informa troco no WhatsApp sem endereço", async ({ pa
 });
 
 test("pedido em dinheiro sem necessidade de troco pode ser confirmado", async ({ page }) => {
-  await page
-    .context()
-    .route("https://wa.me/**", (route) =>
-      route.fulfill({ status: 200, body: "WhatsApp test target" }),
-    );
   await addProductAndOpenCheckout(page);
   await fillCheckout(page);
   await page.getByRole("button", { name: "Dinheiro" }).click();
   await page.getByRole("button", { name: "Não preciso de troco" }).click();
   await page.getByRole("button", { name: /Confirmar pedido/ }).click();
 
-  await expect(page).toHaveURL(/^https:\/\/wa\.me\/15551234567/);
-  const message = getWhatsAppMessage(page.url());
-  await page.goBack();
+  await expect(page).toHaveURL(/\/pedido-confirmado$/);
+  const whatsappHref = await page
+    .getByRole("link", { name: "Abrir WhatsApp com texto do pedido" })
+    .getAttribute("href");
+  const message = getWhatsAppMessage(whatsappHref ?? "");
   await expect(page.getByRole("heading", { name: "Pedido registrado com sucesso!" })).toBeVisible();
   expect(message).toContain("*PAGAMENTO*\nDinheiro\nSem troco");
 });
 
 test("confirmação mantém os botões de WhatsApp e de retorno ao site", async ({ page }) => {
-  await page
-    .context()
-    .route("https://wa.me/**", (route) =>
-      route.fulfill({ status: 200, body: "WhatsApp test target" }),
-    );
   await addProductAndOpenCheckout(page);
   await fillCheckout(page);
   await page.getByRole("button", { name: /Confirmar pedido/ }).click();
 
-  await expect(page).toHaveURL(/^https:\/\/wa\.me\/15551234567/);
-  await page.goBack();
+  await expect(page).toHaveURL(/\/pedido-confirmado$/);
   await expect(page.getByRole("heading", { name: "Pedido registrado com sucesso!" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Abrir WhatsApp e enviar pedido" })).toHaveAttribute(
-    "href",
-    /^https:\/\/wa\.me\/15551234567/,
-  );
+  await expect(
+    page.getByRole("link", { name: "Abrir WhatsApp com texto do pedido" }),
+  ).toHaveAttribute("href", /^https:\/\/wa\.me\/15551234567/);
   await expect(page.getByRole("link", { name: "Voltar ao site" })).toHaveAttribute("href", "/");
 });
 
 test("dashboard agrega vendas e pedidos podem ser filtrados por dia e ano", async ({ page }) => {
-  await page
-    .context()
-    .route("https://wa.me/**", (route) =>
-      route.fulfill({ status: 200, body: "WhatsApp test target" }),
-    );
   await addProductAndOpenCheckout(page);
   await fillCheckout(page);
   await page.getByRole("button", { name: /Confirmar pedido/ }).click();
-  await expect(page).toHaveURL(/^https:\/\/wa\.me\/15551234567/);
+  await expect(page).toHaveURL(/\/pedido-confirmado$/);
 
   const adminPage = await page.context().newPage();
   await loginAsAdmin(adminPage);
@@ -320,15 +291,10 @@ test("permite ativar avisos push no dispositivo do administrador", async ({ page
     "Avisos de novos pedidos ativados neste dispositivo.",
   );
 
-  await page
-    .context()
-    .route("https://wa.me/**", (route) =>
-      route.fulfill({ status: 200, body: "WhatsApp test target" }),
-    );
   await addProductAndOpenCheckout(page);
   await fillCheckout(page);
   await page.getByRole("button", { name: /Confirmar pedido/ }).click();
-  await expect(page).toHaveURL(/^https:\/\/wa\.me\/15551234567/);
+  await expect(page).toHaveURL(/\/pedido-confirmado$/);
 });
 
 test("painel salva banners para PC e celular e a loja seleciona pela tela", async ({ page }) => {
