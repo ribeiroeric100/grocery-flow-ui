@@ -67,6 +67,7 @@ const sqliteSchema = `
   CREATE TABLE IF NOT EXISTS store_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     phone TEXT NOT NULL DEFAULT '',
+    delivery_fee_cents INTEGER NOT NULL DEFAULT 0 CHECK (delivery_fee_cents >= 0),
     opening_hours TEXT NOT NULL DEFAULT '{}',
     hours_configured INTEGER NOT NULL DEFAULT 0 CHECK (hours_configured IN (0, 1)),
     updated_at TEXT NOT NULL
@@ -90,6 +91,7 @@ const sqliteSchema = `
     cash_change_mode TEXT CHECK (cash_change_mode IN ('change', 'none')),
     cash_amount_cents INTEGER,
     delivery_method TEXT NOT NULL DEFAULT 'delivery',
+    delivery_fee_cents INTEGER NOT NULL DEFAULT 0 CHECK (delivery_fee_cents >= 0),
     subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
     total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
@@ -154,6 +156,7 @@ const postgresSchema = [
   `CREATE TABLE IF NOT EXISTS store_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     phone TEXT NOT NULL DEFAULT '',
+    delivery_fee_cents INTEGER NOT NULL DEFAULT 0 CHECK (delivery_fee_cents >= 0),
     opening_hours TEXT NOT NULL DEFAULT '{}',
     hours_configured SMALLINT NOT NULL DEFAULT 0 CHECK (hours_configured IN (0, 1)),
     updated_at TEXT NOT NULL
@@ -177,6 +180,7 @@ const postgresSchema = [
     cash_change_mode TEXT CHECK (cash_change_mode IN ('change', 'none')),
     cash_amount_cents INTEGER,
     delivery_method TEXT NOT NULL DEFAULT 'delivery',
+    delivery_fee_cents INTEGER NOT NULL DEFAULT 0 CHECK (delivery_fee_cents >= 0),
     subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
     total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
@@ -218,6 +222,15 @@ export function initializeSqliteDatabase(db: DatabaseSync): void {
   const orderColumns = db.prepare("PRAGMA table_info(orders)").all() as { name: string }[];
   if (!orderColumns.some((column) => column.name === "delivery_method")) {
     db.exec("ALTER TABLE orders ADD COLUMN delivery_method TEXT NOT NULL DEFAULT 'delivery'");
+  }
+  if (!orderColumns.some((column) => column.name === "delivery_fee_cents")) {
+    db.exec("ALTER TABLE orders ADD COLUMN delivery_fee_cents INTEGER NOT NULL DEFAULT 0");
+  }
+  const storeSettingsColumns = db.prepare("PRAGMA table_info(store_settings)").all() as {
+    name: string;
+  }[];
+  if (!storeSettingsColumns.some((column) => column.name === "delivery_fee_cents")) {
+    db.exec("ALTER TABLE store_settings ADD COLUMN delivery_fee_cents INTEGER NOT NULL DEFAULT 0");
   }
   const couponColumns = db.prepare("PRAGMA table_info(coupons)").all() as { name: string }[];
   if (!couponColumns.some((column) => column.name === "category_scope")) {
@@ -365,6 +378,12 @@ class PostgresDatabase implements SqlDatabase {
     await this.pool.query("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS category TEXT");
     await this.pool.query(
       "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_method TEXT NOT NULL DEFAULT 'delivery'",
+    );
+    await this.pool.query(
+      "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee_cents INTEGER NOT NULL DEFAULT 0",
+    );
+    await this.pool.query(
+      "ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS delivery_fee_cents INTEGER NOT NULL DEFAULT 0",
     );
     await this.pool.query(
       "ALTER TABLE coupons ADD COLUMN IF NOT EXISTS category_scope TEXT NOT NULL DEFAULT 'all'",

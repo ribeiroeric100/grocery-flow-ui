@@ -27,7 +27,7 @@ import type {
   StoreDay,
   StoreSettings,
 } from "@/lib/store-types";
-import { storeDays } from "@/lib/store-types";
+import { maxDeliveryFeeCents, storeDays } from "@/lib/store-types";
 import { couponCategoryScopes } from "@/lib/store-types";
 import { AdminMobileNavigation, AdminNavigation } from "./AdminNavigation";
 
@@ -954,9 +954,11 @@ const initialHours = Object.fromEntries(
 export function StoreSettingsPage() {
   const [settings, setSettings] = useState<StoreSettings>({
     phone: "",
+    deliveryFeeCents: 0,
     hours: initialHours,
     hoursConfigured: false,
   });
+  const [deliveryFeeInput, setDeliveryFeeInput] = useState("0.00");
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [pageError, setPageError] = useState("");
@@ -966,7 +968,10 @@ export function StoreSettingsPage() {
     let active = true;
     void getStoreSettingsFn()
       .then((loadedSettings) => {
-        if (active) setSettings(loadedSettings);
+        if (active) {
+          setSettings(loadedSettings);
+          setDeliveryFeeInput((loadedSettings.deliveryFeeCents / 100).toFixed(2));
+        }
       })
       .catch((error) => {
         console.error("Não foi possível carregar as configurações da loja.", error);
@@ -996,24 +1001,38 @@ export function StoreSettingsPage() {
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const normalizedFee = deliveryFeeInput.trim().replace(",", ".");
+    if (normalizedFee && !/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(normalizedFee)) {
+      setPageError("Informe uma taxa de entrega válida, com até duas casas decimais.");
+      return;
+    }
+    const [whole = "0", fraction = ""] = normalizedFee.split(".");
+    const deliveryFeeCents = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+    if (!Number.isSafeInteger(deliveryFeeCents) || deliveryFeeCents > maxDeliveryFeeCents) {
+      setPageError("A taxa de entrega informada é muito alta.");
+      return;
+    }
     setIsSaving(true);
     setPageError("");
     setNotice("");
     try {
       const result = await saveStoreSettingsFn({
         data: {
-          settings: { phone: settings.phone, hours: settings.hours },
+          settings: { phone: settings.phone, deliveryFeeCents, hours: settings.hours },
         },
       });
       if (!result.ok) {
         setPageError(
           result.errorCode === "invalid_phone"
             ? "Informe um telefone com DDD válido, incluindo o código do país se necessário."
-            : "Confira os horários. A abertura deve ser anterior ao fechamento.",
+            : result.errorCode === "invalid_delivery_fee"
+              ? "Informe uma taxa de entrega válida."
+              : "Confira os horários. A abertura deve ser anterior ao fechamento.",
         );
         return;
       }
       setSettings(result.settings);
+      setDeliveryFeeInput((result.settings.deliveryFeeCents / 100).toFixed(2));
       setNotice("Configurações salvas.");
     } catch (error) {
       console.error("Não foi possível salvar as configurações da loja.", error);
@@ -1027,7 +1046,7 @@ export function StoreSettingsPage() {
     <AdminPageFrame
       active="settings"
       title="Configurações"
-      description="Informe o WhatsApp e os horários de atendimento."
+      description="Informe o WhatsApp, a taxa de entrega e os horários de atendimento."
     >
       {pageError && (
         <p
@@ -1071,6 +1090,31 @@ export function StoreSettingsPage() {
               />
               <span className="mt-1 block text-xs text-muted-foreground">
                 Esse número será usado no link de envio do pedido pelo WhatsApp.
+              </span>
+            </label>
+          </section>
+
+          <section className="rounded-xl border border-border bg-card p-4 sm:p-5">
+            <h2 className="text-lg font-semibold">Entrega</h2>
+            <label className="mt-4 block max-w-xl">
+              <span className="mb-1 block text-xs font-semibold text-muted-foreground">
+                Taxa de entrega (R$)
+              </span>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                value={deliveryFeeInput}
+                onChange={(event) => {
+                  setDeliveryFeeInput(event.target.value);
+                  setPageError("");
+                  setNotice("");
+                }}
+                className={fieldClass}
+              />
+              <span className="mt-1 block text-xs text-muted-foreground">
+                Aplicada somente aos pedidos com entrega em casa. Use 0 para entrega grátis.
               </span>
             </label>
           </section>

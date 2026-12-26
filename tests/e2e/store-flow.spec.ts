@@ -114,7 +114,7 @@ test("cliente escolhe entre baixar a imagem ou abrir o WhatsApp com texto", asyn
     /^pedido-VM-.*\.png$/,
   );
   const whatsappLink = page.getByRole("link", { name: "Abrir WhatsApp com texto do pedido" });
-  await expect(whatsappLink).toHaveAttribute("href", /^https:\/\/wa\.me\/15551234567/);
+  await expect(whatsappLink).toHaveAttribute("href", /^https:\/\/wa\.me\/5515551234567/);
   const message = getWhatsAppMessage((await whatsappLink.getAttribute("href")) ?? "");
   expect(message).toMatch(/^\*NOVO PEDIDO - VERDEMAR\*\nPedido VM-/);
   expect(message).toContain("*ITENS*\n1x Refrigerante E2E — R$ 5,25");
@@ -140,6 +140,48 @@ test("mensagem do WhatsApp informa o cupom e o desconto usados", async ({ page }
   expect(message).toContain("Cupom E2E10: -R$ 0,52");
   expect(message).toContain("*TOTAL: R$ 4,73*");
   expect(message).toContain("*PAGAMENTO*\nPix");
+});
+
+test("taxa configurada entra no total da entrega, mas não na retirada", async ({ page }) => {
+  await loginAsAdmin(page);
+  await page.getByRole("link", { name: "Configurações" }).first().click();
+  await page.getByLabel("Taxa de entrega (R$)").fill("7.50");
+  await page.getByRole("button", { name: "Salvar configurações" }).click();
+  await expect(page.getByRole("status")).toContainText("Configurações salvas.");
+
+  await addProductAndOpenCheckout(page);
+  await expect(page.getByText("Taxa de entrega: R$ 7,50")).toBeVisible();
+  await fillCheckout(page);
+  await page.getByRole("button", { name: /Confirmar pedido/ }).click();
+  await expect(page).toHaveURL(/\/pedido-confirmado$/);
+  const deliveryMessage = getWhatsAppMessage(
+    (await page
+      .getByRole("link", { name: "Abrir WhatsApp com texto do pedido" })
+      .getAttribute("href")) ?? "",
+  );
+  expect(deliveryMessage).toContain("Taxa de entrega: R$ 7,50");
+  expect(deliveryMessage).toContain("*TOTAL: R$ 12,75*");
+  await expect(page.getByText("Taxa de entrega").first()).toBeVisible();
+
+  await addProductAndOpenCheckout(page);
+  await fillCheckout(page);
+  await page.getByRole("button", { name: "Buscar na loja" }).click();
+  await expect(page.getByText(/Taxa de entrega/)).toHaveCount(0);
+  await page.getByRole("button", { name: /Confirmar pedido/ }).click();
+  await expect(page).toHaveURL(/\/pedido-confirmado$/);
+  const pickupMessage = getWhatsAppMessage(
+    (await page
+      .getByRole("link", { name: "Abrir WhatsApp com texto do pedido" })
+      .getAttribute("href")) ?? "",
+  );
+  expect(pickupMessage).not.toContain("Taxa de entrega");
+  expect(pickupMessage).toContain("*TOTAL: R$ 5,25*");
+
+  await page.goto("/painel");
+  await page.getByRole("link", { name: "Configurações" }).first().click();
+  await page.getByLabel("Taxa de entrega (R$)").fill("0");
+  await page.getByRole("button", { name: "Salvar configurações" }).click();
+  await expect(page.getByRole("status")).toContainText("Configurações salvas.");
 });
 
 test("cupom de categoria desconta apenas os produtos elegíveis", async ({ page, browser }) => {
@@ -212,7 +254,7 @@ test("confirmação mantém os botões de WhatsApp e de retorno ao site", async 
   await expect(page.getByRole("heading", { name: "Pedido registrado com sucesso!" })).toBeVisible();
   await expect(
     page.getByRole("link", { name: "Abrir WhatsApp com texto do pedido" }),
-  ).toHaveAttribute("href", /^https:\/\/wa\.me\/15551234567/);
+  ).toHaveAttribute("href", /^https:\/\/wa\.me\/5515551234567/);
   await expect(page.getByRole("link", { name: "Voltar ao site" })).toHaveAttribute("href", "/");
 });
 
@@ -230,7 +272,7 @@ test("dashboard agrega vendas e pedidos podem ser filtrados por dia e ano", asyn
   );
   await adminPage.getByRole("link", { name: "Dashboard", exact: true }).click();
   await expect(adminPage.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
-  await expect(adminPage.getByText("Faturamento", { exact: true }).first()).toBeVisible();
+  await expect(adminPage.getByText("Faturamento pelo site", { exact: true })).toBeVisible();
   const beverages = adminPage
     .getByRole("heading", { name: "Bebidas" })
     .locator("xpath=ancestor::article[1]");
@@ -332,6 +374,7 @@ test("painel salva banners para PC e celular e a loja seleciona pela tela", asyn
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
+  const carousel = page.getByRole("region", { name: "Carrossel de banners" });
   const secondBannerDot = page.getByRole("button", { name: "Exibir banner 2" });
   await expect(secondBannerDot).toBeVisible();
   await secondBannerDot.click();
@@ -342,6 +385,55 @@ test("painel salva banners para PC e celular e a loja seleciona pela tela", asyn
   await expect
     .poll(() => image.evaluate((element) => (element as HTMLImageElement).currentSrc))
     .toBe(mobileBannerDataUrl);
+
+  await page.mouse.move(0, 0);
+  await carousel.evaluate((element) => {
+    const touch = new Touch({
+      identifier: 1,
+      target: element,
+      clientX: 300,
+      clientY: 200,
+    });
+    element.dispatchEvent(
+      new TouchEvent("touchstart", { bubbles: true, changedTouches: [touch], touches: [touch] }),
+    );
+  });
+  await page.waitForTimeout(6_200);
+  await expect(page.getByRole("link", { name: "Banner responsivo E2E" })).toBeVisible();
+  await carousel.evaluate((element) => {
+    const touch = new Touch({
+      identifier: 1,
+      target: element,
+      clientX: 300,
+      clientY: 200,
+    });
+    element.dispatchEvent(
+      new TouchEvent("touchend", { bubbles: true, changedTouches: [touch], touches: [] }),
+    );
+  });
+  await page.waitForTimeout(6_200);
+  await expect(page.getByRole("link", { name: "Segundo banner E2E" })).toBeVisible();
+  await carousel.evaluate((element) => {
+    const start = new Touch({
+      identifier: 2,
+      target: element,
+      clientX: 300,
+      clientY: 200,
+    });
+    const end = new Touch({
+      identifier: 2,
+      target: element,
+      clientX: 100,
+      clientY: 200,
+    });
+    element.dispatchEvent(
+      new TouchEvent("touchstart", { bubbles: true, changedTouches: [start], touches: [start] }),
+    );
+    element.dispatchEvent(
+      new TouchEvent("touchend", { bubbles: true, changedTouches: [end], touches: [] }),
+    );
+  });
+  await expect(page.getByRole("link", { name: "Banner responsivo E2E" })).toBeVisible();
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect

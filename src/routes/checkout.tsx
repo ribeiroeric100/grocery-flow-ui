@@ -5,6 +5,7 @@ import { Header } from "@/components/Header";
 import { useCart } from "@/lib/cart";
 import { formatBRL } from "@/lib/products";
 import { createOrderFn, validateCouponFn } from "@/lib/api/order.functions";
+import { getStoreSettingsFn } from "@/lib/api/store-management.functions";
 import type { CashChangeMode, DeliveryMethod } from "@/lib/order-types";
 
 export const Route = createFileRoute("/checkout")({
@@ -19,7 +20,8 @@ function CheckoutPage() {
   const { subtotal, detailed, ready, clear } = useCart();
   const orderCreated = useRef(false);
   const [discountCents, setDiscountCents] = useState(0);
-  const total = Math.max(0, subtotal - discountCents / 100);
+  const [deliveryFeeCents, setDeliveryFeeCents] = useState<number | null>(null);
+  const [deliveryFeeError, setDeliveryFeeError] = useState("");
 
   const [form, setForm] = useState({
     nome: "",
@@ -36,6 +38,32 @@ function CheckoutPage() {
   const [submitError, setSubmitError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [couponCode, setCouponCode] = useState("");
+  const totalCents = Math.max(
+    0,
+    Math.round(subtotal * 100) -
+      discountCents +
+      (deliveryMethod === "delivery" ? (deliveryFeeCents ?? 0) : 0),
+  );
+  const total = totalCents / 100;
+
+  useEffect(() => {
+    let active = true;
+    void getStoreSettingsFn()
+      .then((settings) => {
+        if (active) setDeliveryFeeCents(settings.deliveryFeeCents);
+      })
+      .catch((error) => {
+        console.error("Não foi possível carregar a taxa de entrega.", error);
+        if (active) {
+          setDeliveryFeeError(
+            "Não foi possível consultar a taxa de entrega. Atualize a página ou escolha buscar na loja.",
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -99,6 +127,12 @@ function CheckoutPage() {
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError("");
+    if (deliveryMethod === "delivery" && deliveryFeeCents === null) {
+      setSubmitError(
+        deliveryFeeError || "Aguarde o carregamento da taxa de entrega antes de confirmar.",
+      );
+      return;
+    }
     setIsSubmitting(true);
     try {
       const result = await createOrderFn({
@@ -129,6 +163,7 @@ function CheckoutPage() {
           cash_choice_required: "Escolha se precisa de troco.",
           invalid_cash_amount: "Informe uma opção e um valor de troco válidos.",
           cash_below_total: "O valor para troco não pode ser menor que o total do pedido.",
+          total_too_large: "O total do pedido excede o limite permitido. Revise os itens da cesta.",
         } satisfies Record<string, string>;
         setSubmitError(messages[result.errorCode]);
         return;
@@ -203,13 +238,25 @@ function CheckoutPage() {
                 </li>
               ))}
             </ul>
+            <div className="mt-3 flex items-center justify-between border-t border-border pt-3 text-sm text-muted-foreground">
+              <span>Subtotal dos produtos</span>
+              <span>{formatBRL(Math.round(subtotal * 100) / 100)}</span>
+            </div>
             {discountCents > 0 && (
-              <div className="mt-3 flex items-center justify-between text-sm text-primary">
+              <div className="mt-2 flex items-center justify-between text-sm text-primary">
                 <span>Desconto {couponCode}</span>
                 <span className="font-semibold">-{formatBRL(discountCents / 100)}</span>
               </div>
             )}
-            <div className="mt-4 flex items-baseline justify-between border-t border-border pt-3">
+            {deliveryMethod === "delivery" && (
+              <div className="mt-2 flex items-center justify-between text-sm text-muted-foreground">
+                <span>Taxa de entrega</span>
+                <span>
+                  {deliveryFeeCents === null ? "Consultando..." : formatBRL(deliveryFeeCents / 100)}
+                </span>
+              </div>
+            )}
+            <div className="mt-3 flex items-baseline justify-between border-t border-border pt-3">
               <span className="text-sm font-semibold">Total do pedido</span>
               <span className="text-xl font-bold">{formatBRL(total)}</span>
             </div>
@@ -254,6 +301,20 @@ function CheckoutPage() {
                 label="Buscar na loja"
               />
             </div>
+            {deliveryMethod === "delivery" && (
+              <p
+                className={`mt-3 rounded-xl p-3 text-sm ${
+                  deliveryFeeError
+                    ? "bg-destructive/10 text-destructive"
+                    : "bg-primary-soft text-accent-foreground"
+                }`}
+                role={deliveryFeeError ? "alert" : "status"}
+              >
+                {deliveryFeeCents === null
+                  ? deliveryFeeError || "Consultando a taxa de entrega..."
+                  : `Taxa de entrega: ${formatBRL(deliveryFeeCents / 100)}`}
+              </p>
+            )}
             {deliveryMethod === "delivery" ? (
               <div className="mt-4">
                 <h3 className="mb-3 text-sm font-semibold">Endereço de entrega</h3>
@@ -389,7 +450,7 @@ function CheckoutPage() {
           </p>
           <button
             type="submit"
-            disabled={isSubmitting}
+            disabled={isSubmitting || (deliveryMethod === "delivery" && deliveryFeeCents === null)}
             className="flex min-h-14 w-full items-center justify-center rounded-xl bg-primary px-5 py-3 text-base font-bold text-primary-foreground transition hover:brightness-110 disabled:cursor-wait disabled:opacity-60"
           >
             {isSubmitting ? "Registrando pedido..." : `Confirmar pedido · ${formatBRL(total)}`}

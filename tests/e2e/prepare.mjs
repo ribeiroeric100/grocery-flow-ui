@@ -33,6 +33,7 @@ db.exec(`
   CREATE TABLE store_settings (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     phone TEXT NOT NULL DEFAULT '',
+    delivery_fee_cents INTEGER NOT NULL DEFAULT 0,
     opening_hours TEXT NOT NULL DEFAULT '{}',
     hours_configured INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
@@ -82,7 +83,7 @@ const openingHours = Object.fromEntries(
 db.prepare(
   `INSERT INTO store_settings (id, phone, opening_hours, hours_configured, updated_at)
    VALUES (1, ?, ?, ?, ?)`,
-).run("15551234567", JSON.stringify(openingHours), 1, new Date().toISOString());
+).run("5515551234567", JSON.stringify(openingHours), 1, new Date().toISOString());
 db.prepare(
   `INSERT INTO coupons (code, discount_type, discount_value, minimum_order_cents)
    VALUES (?, ?, ?, ?)`,

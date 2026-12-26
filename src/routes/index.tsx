@@ -1,6 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Layout } from "@/components/Layout";
 import { ProductCard } from "@/components/ProductCard";
 import { useCart } from "@/lib/cart";
@@ -25,6 +25,9 @@ function Home() {
   const featured = products.slice(0, 8);
   const [banners, setBanners] = useState<ManagedBanner[]>([]);
   const [bannerIndex, setBannerIndex] = useState(0);
+  const [isBannerPaused, setIsBannerPaused] = useState(false);
+  const touchStart = useRef<{ x: number; startedAt: number } | null>(null);
+  const suppressBannerClick = useRef(false);
   const [storeSettings, setStoreSettings] = useState<StoreSettings | null>(null);
   const [storeInfoError, setStoreInfoError] = useState("");
 
@@ -46,12 +49,46 @@ function Home() {
   }, []);
 
   useEffect(() => {
-    if (banners.length < 2) return;
+    if (banners.length < 2 || isBannerPaused) return;
     const timer = window.setInterval(() => {
       setBannerIndex((current) => (current + 1) % banners.length);
     }, 6_000);
     return () => window.clearInterval(timer);
-  }, [banners.length]);
+  }, [banners.length, isBannerPaused]);
+
+  const handleBannerTouchStart = (event: React.TouchEvent<HTMLElement>) => {
+    if (banners.length < 2) return;
+    const touch = event.touches[0];
+    if (!touch) return;
+    touchStart.current = { x: touch.clientX, startedAt: Date.now() };
+    setIsBannerPaused(true);
+  };
+
+  const handleBannerTouchEnd = (event: React.TouchEvent<HTMLElement>) => {
+    const started = touchStart.current;
+    const touch = event.changedTouches[0];
+    touchStart.current = null;
+    if (!started || !touch) {
+      setIsBannerPaused(false);
+      return;
+    }
+
+    const delta = touch.clientX - started.x;
+    const swiped = Math.abs(delta) >= 45;
+    const held = Date.now() - started.startedAt >= 350;
+    if (swiped) {
+      setBannerIndex(
+        (current) => (current + (delta < 0 ? 1 : -1) + banners.length) % banners.length,
+      );
+    }
+    if (swiped || held) {
+      suppressBannerClick.current = true;
+      window.setTimeout(() => {
+        suppressBannerClick.current = false;
+      }, 500);
+    }
+    setIsBannerPaused(false);
+  };
 
   const activeBanner = banners[bannerIndex] ?? banners[0];
   const availableDays = storeSettings?.hoursConfigured
@@ -60,7 +97,17 @@ function Home() {
 
   return (
     <Layout>
-      <section className="relative overflow-hidden rounded-2xl bg-card">
+      <section
+        className="relative overflow-hidden rounded-2xl bg-card touch-pan-y"
+        role={banners.length > 1 ? "region" : undefined}
+        aria-label={banners.length > 1 ? "Carrossel de banners" : undefined}
+        onTouchStart={handleBannerTouchStart}
+        onTouchEnd={handleBannerTouchEnd}
+        onTouchCancel={() => {
+          touchStart.current = null;
+          setIsBannerPaused(false);
+        }}
+      >
         {activeBanner && (
           <a
             href={activeBanner.destination}
@@ -68,6 +115,12 @@ function Home() {
             rel={activeBanner.destination.startsWith("https://") ? "noreferrer" : undefined}
             className="block w-full overflow-hidden"
             aria-label={activeBanner.title}
+            onClick={(event) => {
+              if (suppressBannerClick.current) {
+                event.preventDefault();
+                suppressBannerClick.current = false;
+              }
+            }}
           >
             <picture className="block w-full">
               <source

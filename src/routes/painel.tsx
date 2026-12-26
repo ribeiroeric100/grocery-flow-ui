@@ -934,15 +934,15 @@ function SalesDashboardPage() {
           <p className="mb-4 text-sm text-muted-foreground">
             {rangeLabel}
             {rangeLabel ? " · " : ""}
-            Receita de pedidos não cancelados
+            Receita de pedidos feitos pelo site que não foram cancelados
           </p>
 
           <section className="mb-5 grid gap-3 md:grid-cols-3">
             {[
-              { label: "Faturamento", value: formatBRL(totalRevenueCents / 100) },
-              { label: "Pedidos", value: totalOrders.toLocaleString("pt-BR") },
+              { label: "Faturamento pelo site", value: formatBRL(totalRevenueCents / 100) },
+              { label: "Pedidos pelo site", value: totalOrders.toLocaleString("pt-BR") },
               {
-                label: "Média por pedido",
+                label: "Média por pedido do site",
                 value: formatBRL(totalOrders ? totalRevenueCents / totalOrders / 100 : 0),
               },
             ].map((metric) => (
@@ -967,7 +967,7 @@ function SalesDashboardPage() {
             <div
               className="mt-4 h-72 w-full sm:h-96"
               role="img"
-              aria-label="Gráfico de faturamento"
+              aria-label="Gráfico de faturamento dos pedidos feitos pelo site"
             >
               {isLoading ? (
                 <p className="grid h-full place-items-center text-sm text-muted-foreground">
@@ -998,7 +998,10 @@ function SalesDashboardPage() {
                       }
                     />
                     <Tooltip
-                      formatter={(value) => [formatBRL(Number(value ?? 0) / 100), "Faturamento"]}
+                      formatter={(value) => [
+                        formatBRL(Number(value ?? 0) / 100),
+                        "Faturamento pelo site",
+                      ]}
                       labelFormatter={(_label, payload) => {
                         const dateKey = payload[0]?.payload?.key;
                         if (typeof dateKey !== "string") return "";
@@ -1515,6 +1518,11 @@ function OrderManagementPage() {
                         <p className="mt-2 text-sm text-muted-foreground">
                           Desconto{order.couponCode ? ` (${order.couponCode})` : ""}: -
                           {formatBRL(order.discountCents / 100)}
+                        </p>
+                      )}
+                      {order.deliveryMethod === "delivery" && (order.deliveryFeeCents ?? 0) > 0 && (
+                        <p className="mt-2 text-sm text-muted-foreground">
+                          Taxa de entrega: {formatBRL(order.deliveryFeeCents / 100)}
                         </p>
                       )}
                       <p className="mt-3 border-t border-border pt-2 text-right text-lg font-bold">

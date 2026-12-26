@@ -10,6 +10,7 @@ export const storeDays = [
 
 export type StoreDay = (typeof storeDays)[number];
 export type OpeningHours = Record<StoreDay, { open: boolean; opensAt: string; closesAt: string }>;
+export const maxDeliveryFeeCents = 2_147_483_647;
 
 const weekdayLabels = {
   segunda: "Segunda-feira",
@@ -110,6 +111,7 @@ export type ManagedCoupon = {
 
 export type StoreSettings = {
   phone: string;
+  deliveryFeeCents: number;
   hours: OpeningHours;
   hoursConfigured: boolean;
 };

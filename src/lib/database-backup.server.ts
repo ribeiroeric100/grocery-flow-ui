@@ -53,7 +53,14 @@ const backupTables = {
     "created_at",
     "updated_at",
   ],
-  store_settings: ["id", "phone", "opening_hours", "hours_configured", "updated_at"],
+  store_settings: [
+    "id",
+    "phone",
+    "delivery_fee_cents",
+    "opening_hours",
+    "hours_configured",
+    "updated_at",
+  ],
   admin_push_subscriptions: ["endpoint", "p256dh", "auth", "created_at"],
   orders: [
     "id",
@@ -68,6 +75,7 @@ const backupTables = {
     "cash_change_mode",
     "cash_amount_cents",
     "delivery_method",
+    "delivery_fee_cents",
     "subtotal_cents",
     "discount_cents",
     "total_cents",

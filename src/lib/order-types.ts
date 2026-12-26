@@ -30,6 +30,7 @@ export type PersistedOrder = {
   }[];
   subtotalCents: number;
   discountCents: number;
+  deliveryFeeCents: number;
   totalCents: number;
   couponCode: string | null;
   createdAt: string;

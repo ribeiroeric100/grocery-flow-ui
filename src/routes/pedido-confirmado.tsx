@@ -132,6 +132,12 @@ function ConfirmedPage() {
                   <span>-{formatBRL(order.discountCents / 100)}</span>
                 </div>
               )}
+              {order.deliveryMethod === "delivery" && (order.deliveryFeeCents ?? 0) > 0 && (
+                <div className="flex justify-between text-muted-foreground">
+                  <span>Taxa de entrega</span>
+                  <span>{formatBRL(order.deliveryFeeCents / 100)}</span>
+                </div>
+              )}
               <div className="flex justify-between pt-1 text-base font-bold">
                 <span>Total</span>
                 <span>{formatBRL(order.totalCents / 100)}</span>

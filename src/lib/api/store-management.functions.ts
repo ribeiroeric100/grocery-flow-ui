@@ -2,7 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { assertAdminSession } from "../admin-auth.server";
 import { getDatabase } from "../orders.server";
-import { storeDays } from "../store-types";
+import { maxDeliveryFeeCents, storeDays } from "../store-types";
 import {
   deleteBanner,
   getStoreSettings,
@@ -66,6 +66,7 @@ const hoursShape = Object.fromEntries(storeDays.map((day) => [day, dayHoursSchem
 const settingsSchema = z.object({
   settings: z.object({
     phone: z.string().max(32),
+    deliveryFeeCents: z.number().int().min(0).max(maxDeliveryFeeCents),
     hours: z.object(hoursShape),
   }),
 });

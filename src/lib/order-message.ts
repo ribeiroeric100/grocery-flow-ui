@@ -16,6 +16,10 @@ export function buildOrderWhatsAppMessage(order: PersistedOrder): string {
     order.couponCode && order.discountCents > 0
       ? `\nCupom ${order.couponCode}: -${formatBRL(order.discountCents / 100)}`
       : "";
+  const deliveryFeeLine =
+    order.deliveryMethod === "delivery" && (order.deliveryFeeCents ?? 0) > 0
+      ? `\nTaxa de entrega: ${formatBRL(order.deliveryFeeCents / 100)}`
+      : "";
   const cashLine =
     order.payment !== "dinheiro"
       ? ""
@@ -30,6 +34,7 @@ export function buildOrderWhatsAppMessage(order: PersistedOrder): string {
     `*ITENS*\n${items.join("\n")}\n\n` +
     `Subtotal: ${formatBRL(order.subtotalCents / 100)}` +
     couponLine +
+    deliveryFeeLine +
     `\n*TOTAL: ${formatBRL(order.totalCents / 100)}*\n\n` +
     `*ENTREGA*\n${order.form.nome}\n${deliveryDetails}\n\n` +
     `*PAGAMENTO*\n${paymentLabel[order.payment]}` +

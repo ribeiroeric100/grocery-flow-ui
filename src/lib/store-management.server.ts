@@ -9,7 +9,7 @@ import type {
   OpeningHours,
   StoreSettings,
 } from "./store-types";
-import { couponCategoryScopes, storeDays } from "./store-types";
+import { couponCategoryScopes, maxDeliveryFeeCents, storeDays } from "./store-types";
 
 const maximumBannerImageSize = 3_145_728;
 
@@ -42,7 +42,8 @@ export class StoreManagementError extends Error {
     | "invalid_banner"
     | "invalid_coupon"
     | "invalid_phone"
-    | "invalid_hours";
+    | "invalid_hours"
+    | "invalid_delivery_fee";
 
   constructor(
     code:
@@ -51,7 +52,8 @@ export class StoreManagementError extends Error {
       | "invalid_banner"
       | "invalid_coupon"
       | "invalid_phone"
-      | "invalid_hours",
+      | "invalid_hours"
+      | "invalid_delivery_fee",
   ) {
     super(code);
     this.name = "StoreManagementError";
@@ -374,11 +376,16 @@ const defaultHours: OpeningHours = Object.fromEntries(
 export async function getStoreSettings(db: SqlDatabase = getDatabase()): Promise<StoreSettings> {
   const { rows } = await db.query<{
     phone: string;
+    delivery_fee_cents: number;
     opening_hours: string;
     hours_configured: number;
-  }>("SELECT phone, opening_hours, hours_configured FROM store_settings WHERE id = 1");
+  }>(
+    "SELECT phone, delivery_fee_cents, opening_hours, hours_configured FROM store_settings WHERE id = 1",
+  );
   const row = rows[0];
-  if (!row) return { phone: "", hours: defaultHours, hoursConfigured: false };
+  if (!row) {
+    return { phone: "", deliveryFeeCents: 0, hours: defaultHours, hoursConfigured: false };
+  }
 
   let hours: unknown;
   try {
@@ -404,6 +411,7 @@ export async function getStoreSettings(db: SqlDatabase = getDatabase()): Promise
   }
   return {
     phone: row.phone,
+    deliveryFeeCents: row.delivery_fee_cents,
     hours: hours as OpeningHours,
     hoursConfigured: row.hours_configured === 1,
   };
@@ -411,7 +419,7 @@ export async function getStoreSettings(db: SqlDatabase = getDatabase()): Promise
 
 export async function saveStoreSettings(
   db: SqlDatabase,
-  input: { phone: string; hours: OpeningHours },
+  input: { phone: string; deliveryFeeCents: number; hours: OpeningHours },
 ): Promise<StoreSettings> {
   const rawPhone = input.phone.replace(/\D/g, "");
   const phone =
@@ -421,6 +429,13 @@ export async function saveStoreSettings(
         ? rawPhone
         : "";
   if (input.phone.trim() && !phone) throw new StoreManagementError("invalid_phone");
+  if (
+    !Number.isSafeInteger(input.deliveryFeeCents) ||
+    input.deliveryFeeCents < 0 ||
+    input.deliveryFeeCents > maxDeliveryFeeCents
+  ) {
+    throw new StoreManagementError("invalid_delivery_fee");
+  }
 
   for (const day of storeDays) {
     const hours = input.hours[day];
@@ -436,14 +451,21 @@ export async function saveStoreSettings(
 
   const now = new Date().toISOString();
   await db.query(
-    `INSERT INTO store_settings (id, phone, opening_hours, hours_configured, updated_at)
-     VALUES (1, $1, $2, 1, $3)
+    `INSERT INTO store_settings (
+       id, phone, delivery_fee_cents, opening_hours, hours_configured, updated_at
+     ) VALUES (1, $1, $2, $3, 1, $4)
      ON CONFLICT(id) DO UPDATE SET
        phone = excluded.phone,
+       delivery_fee_cents = excluded.delivery_fee_cents,
        opening_hours = excluded.opening_hours,
        hours_configured = 1,
        updated_at = excluded.updated_at`,
-    [phone, JSON.stringify(input.hours), now],
+    [phone, input.deliveryFeeCents, JSON.stringify(input.hours), now],
   );
-  return { phone, hours: input.hours, hoursConfigured: true };
+  return {
+    phone,
+    deliveryFeeCents: input.deliveryFeeCents,
+    hours: input.hours,
+    hoursConfigured: true,
+  };
 }

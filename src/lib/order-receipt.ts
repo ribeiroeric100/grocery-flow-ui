@@ -217,6 +217,10 @@ export async function createOrderReceiptImage(order: PersistedOrder): Promise<Bl
   cursor += 42;
   const discountBaseline = order.discountCents > 0 ? cursor : 0;
   if (discountBaseline) cursor += 42;
+  const deliveryFeeCents = order.deliveryFeeCents ?? 0;
+  const deliveryFeeBaseline =
+    order.deliveryMethod === "delivery" && deliveryFeeCents > 0 ? cursor : 0;
+  if (deliveryFeeBaseline) cursor += 42;
   const totalBaseline = cursor + 3;
   cursor += 42;
   const summaryBottom = cursor + 22;
@@ -312,6 +316,16 @@ export async function createOrderReceiptImage(order: PersistedOrder): Promise<Bl
       `-${formatBRL(order.discountCents / 100)}`,
       contentX + contentWidth - 30,
       discountBaseline,
+    );
+  }
+  if (deliveryFeeBaseline) {
+    context.textAlign = "left";
+    context.fillText("Taxa de entrega", contentX + 30, deliveryFeeBaseline);
+    context.textAlign = "right";
+    context.fillText(
+      formatBRL(deliveryFeeCents / 100),
+      contentX + contentWidth - 30,
+      deliveryFeeBaseline,
     );
   }
   context.font = boldSummaryFont;

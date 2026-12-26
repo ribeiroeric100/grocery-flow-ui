@@ -10,6 +10,7 @@ import type {
   Payment,
   PersistedOrder,
 } from "./order-types";
+import { maxDeliveryFeeCents } from "./store-types";
 
 export type CreateOrderInput = {
   form: OrderForm;
@@ -29,7 +30,8 @@ export type OrderErrorCode =
   | "cash_choice_required"
   | "invalid_cash_amount"
   | "cash_below_total"
-  | "coupon_category_mismatch";
+  | "coupon_category_mismatch"
+  | "total_too_large";
 
 export class OrderCreationError extends Error {
   readonly code: OrderErrorCode;
@@ -316,7 +318,24 @@ export async function createOrder(
       if (usage.rowCount !== 1) throw new OrderCreationError("invalid_coupon");
     }
 
-    const totalCents = subtotalCents - discountCents;
+    let deliveryFeeCents = 0;
+    if (input.deliveryMethod === "delivery") {
+      const { rows } = await transaction.query<{ delivery_fee_cents: number }>(
+        "SELECT delivery_fee_cents FROM store_settings WHERE id = 1",
+      );
+      deliveryFeeCents = rows[0]?.delivery_fee_cents ?? 0;
+      if (
+        !Number.isSafeInteger(deliveryFeeCents) ||
+        deliveryFeeCents < 0 ||
+        deliveryFeeCents > maxDeliveryFeeCents
+      ) {
+        throw new Error("A taxa de entrega configurada é inválida.");
+      }
+    }
+    const totalCents = subtotalCents - discountCents + deliveryFeeCents;
+    if (!Number.isSafeInteger(totalCents) || totalCents > maxDeliveryFeeCents) {
+      throw new OrderCreationError("total_too_large");
+    }
     const cashAmountCents =
       input.payment === "dinheiro" && input.cashChangeMode === "change"
         ? parseCashAmount(input.cashAmount)
@@ -358,8 +377,9 @@ export async function createOrder(
       `INSERT INTO orders (
           order_number, customer_name, customer_phone, street, street_number,
           neighborhood, address_complement, payment, cash_change_mode, delivery_method,
-          cash_amount_cents, subtotal_cents, discount_cents, total_cents, coupon_code, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+          delivery_fee_cents, cash_amount_cents, subtotal_cents, discount_cents, total_cents,
+          coupon_code, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         RETURNING id`,
       [
         number,
@@ -372,6 +392,7 @@ export async function createOrder(
         input.payment,
         input.cashChangeMode,
         input.deliveryMethod,
+        deliveryFeeCents,
         cashAmountCents,
         subtotalCents,
         discountCents,
@@ -410,6 +431,7 @@ export async function createOrder(
       items: orderItems,
       subtotalCents,
       discountCents,
+      deliveryFeeCents,
       totalCents,
       couponCode,
       createdAt: now,
@@ -447,6 +469,7 @@ export async function listManagedOrders(
     delivery_method: DeliveryMethod;
     subtotal_cents: number;
     discount_cents: number;
+    delivery_fee_cents: number;
     total_cents: number;
     coupon_code: string | null;
     status: string;
@@ -455,7 +478,7 @@ export async function listManagedOrders(
     `SELECT id, order_number, customer_name, customer_phone, street, street_number,
               neighborhood, address_complement, payment, cash_change_mode,
               cash_amount_cents, delivery_method, subtotal_cents, discount_cents, total_cents,
-              coupon_code, status, created_at
+              delivery_fee_cents, coupon_code, status, created_at
        FROM orders ${dateCondition} ORDER BY created_at DESC, id DESC ${resultLimit}`,
     dateValues,
   );
@@ -520,6 +543,7 @@ export async function listManagedOrders(
       })),
       subtotalCents: row.subtotal_cents,
       discountCents: row.discount_cents,
+      deliveryFeeCents: row.delivery_fee_cents,
       totalCents: row.total_cents,
       couponCode: row.coupon_code,
       status: row.status as OrderStatus,
