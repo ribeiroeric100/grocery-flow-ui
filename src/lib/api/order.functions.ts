@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { getRequestIP } from "@tanstack/react-start/server";
 import { z } from "zod";
 import { createOrder, getDatabase, OrderCreationError, validateCoupon } from "../orders.server";
 import { sendNewOrderPush } from "../push-notifications.server";
@@ -13,13 +14,17 @@ const createOrderSchema = z
       bairro: z.string().trim().max(120),
       complemento: z.string().trim().max(160),
     }),
+    honeypot: z.string().max(200).optional(),
     deliveryMethod: z.enum(["delivery", "pickup"]),
+    substitutionPreference: z.enum(["similar", "contact", "remove"]),
     payment: z.enum(["pix", "cartao", "dinheiro"]),
     cashChangeMode: z.enum(["change", "none"]).nullable(),
     cashAmount: z.string().max(20),
     couponCode: z.string().trim().max(40),
     items: z
-      .array(z.object({ id: z.string().min(1).max(100), qty: z.number().int().min(1).max(99) }))
+      .array(
+        z.object({ id: z.string().min(1).max(100), qty: z.number().int().min(1).max(100_000) }),
+      )
       .min(1)
       .max(100)
       .refine((items) => new Set(items.map((item) => item.id)).size === items.length),
@@ -42,7 +47,12 @@ export const createOrderFn = createServerFn({ method: "POST" })
   .validator(createOrderSchema)
   .handler(async ({ data }) => {
     try {
-      const order = await createOrder(getDatabase(), data);
+      const { honeypot, ...orderData } = data;
+      const order = await createOrder(getDatabase(), {
+        ...orderData,
+        clientAddress: getRequestIP() ?? "unknown",
+        honeypot,
+      });
       try {
         const notification = await sendNewOrderPush(getDatabase(), order);
         return { ok: true as const, order, notification };
@@ -66,7 +76,9 @@ export const validateCouponFn = createServerFn({ method: "POST" })
     z.object({
       code: z.string().trim().max(40),
       items: z
-        .array(z.object({ id: z.string().min(1).max(100), qty: z.number().int().min(1).max(99) }))
+        .array(
+          z.object({ id: z.string().min(1).max(100), qty: z.number().int().min(1).max(100_000) }),
+        )
         .max(100),
     }),
   )

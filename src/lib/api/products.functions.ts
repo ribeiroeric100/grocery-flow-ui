@@ -4,6 +4,7 @@ import { assertAdminSession } from "../admin-auth.server";
 import { getDatabase } from "../orders.server";
 import {
   deleteProduct,
+  importProducts,
   listActiveProducts,
   listManagedProducts,
   ProductManagementError,
@@ -37,7 +38,9 @@ const productSchema = z.object({
       ),
     unit: z.string().trim().min(1).max(30),
     stock: z.number().int().min(0).max(1_000_000),
-    imageDataUrl: z.string().max(1_400_000).nullable(),
+    lowStockThreshold: z.number().int().min(0).max(1_000_000),
+    soldByWeight: z.boolean(),
+    imageUrl: z.string().max(1_400_000).nullable(),
     active: z.boolean(),
   }),
 });
@@ -74,6 +77,26 @@ export const deleteProductFn = createServerFn({ method: "POST" })
     try {
       await deleteProduct(getDatabase(), data.id);
       return { ok: true as const };
+    } catch (error) {
+      if (error instanceof ProductManagementError) {
+        return { ok: false as const, errorCode: error.code };
+      }
+      throw error;
+    }
+  });
+
+export const importProductsFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      format: z.enum(["csv", "xlsx"]),
+      content: z.string().min(1).max(1_400_000),
+    }),
+  )
+  .handler(async ({ data }) => {
+    await assertAdminSession();
+    try {
+      const importedCount = await importProducts(getDatabase(), data.content, data.format);
+      return { ok: true as const, importedCount };
     } catch (error) {
       if (error instanceof ProductManagementError) {
         return { ok: false as const, errorCode: error.code };

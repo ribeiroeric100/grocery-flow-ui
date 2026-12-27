@@ -9,8 +9,37 @@ export type Product = {
   imageUrl?: string;
   tag?: "promo" | "novo";
   stock: number;
+  lowStockThreshold: number;
+  soldByWeight: boolean;
   active: boolean;
 };
+
+export function getQuantityAmount(product: Product, quantity: number): number {
+  return product.soldByWeight ? quantity / 1000 : quantity;
+}
+
+export function getQuantityTotal(product: Product, quantity: number): number {
+  return Math.round(product.price * getQuantityAmount(product, quantity) * 100) / 100;
+}
+
+export function formatQuantity(product: Product, quantity: number): string {
+  const amount = getQuantityAmount(product, quantity);
+  return product.soldByWeight
+    ? formatWeightInKg(quantity)
+    : `${amount.toLocaleString("pt-BR")} ${product.unit}`;
+}
+
+export function formatSaleQuantity(product: Product, quantity: number): string {
+  return product.soldByWeight ? formatWeightInKg(quantity) : String(quantity);
+}
+
+export function formatWeightInKg(grams: number): string {
+  return `${(grams / 1000).toLocaleString("pt-BR", { maximumFractionDigits: 3 })} kg`;
+}
+
+export function getQuantityStep(product: Product): number {
+  return product.soldByWeight ? 100 : 1;
+}
 
 export const categories = [
   { id: "frutas", name: "Frutas", emoji: "🍎" },
@@ -36,3 +65,5 @@ export const categoryTabs = [
 
 export const formatBRL = (v: number) =>
   v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+
+export const isUnitBasedProduct = (product: Product) => !product.soldByWeight;

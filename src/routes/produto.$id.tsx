@@ -1,12 +1,18 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { ArrowLeft, Heart, Minus, Plus, ShoppingBag } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Header } from "@/components/Header";
 import { BottomNav } from "@/components/BottomNav";
 import { ProductThumb } from "@/components/ProductThumb";
 import { ProductCard } from "@/components/ProductCard";
 import { useCart } from "@/lib/cart";
-import { formatBRL } from "@/lib/products";
+import {
+  formatBRL,
+  formatSaleQuantity,
+  getQuantityTotal,
+  getQuantityStep,
+  isUnitBasedProduct,
+} from "@/lib/products";
 
 export const Route = createFileRoute("/produto/$id")({
   head: () => ({ meta: [{ title: "Produto · Verdemar" }] }),
@@ -18,7 +24,11 @@ function ProductDetail() {
   const navigate = useNavigate();
   const { add, products, ready, catalogError } = useCart();
   const product = products.find((candidate) => candidate.id === id);
-  const [qty, setQty] = useState(1);
+  const [selectedQuantity, setSelectedQuantity] = useState<number | null>(null);
+
+  useEffect(() => {
+    setSelectedQuantity(null);
+  }, [id]);
 
   if (!ready) {
     return (
@@ -50,7 +60,9 @@ function ProductDetail() {
   const related = products
     .filter((p) => p.category === product.category && p.id !== product.id)
     .slice(0, 4);
-  const total = product.price * qty;
+  const step = getQuantityStep(product);
+  const qty = selectedQuantity ?? step;
+  const total = getQuantityTotal(product, qty);
 
   return (
     <div className="min-h-screen bg-background pb-32 md:pb-12">
@@ -93,6 +105,19 @@ function ProductDetail() {
             </span>
             <h1 className="mt-1 text-3xl font-bold tracking-tight">{product.name}</h1>
             <p className="mt-1 text-sm text-muted-foreground">{product.description}</p>
+            {product.stock < step ? (
+              <p className="mt-3 rounded-lg bg-surface px-3 py-2 text-sm font-semibold text-muted-foreground">
+                Esgotado
+              </p>
+            ) : (
+              isUnitBasedProduct(product) &&
+              product.stock < product.lowStockThreshold &&
+              product.lowStockThreshold > 0 && (
+                <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-800">
+                  Aproveite, restam só {product.stock} unidades!
+                </p>
+              )
+            )}
 
             <div className="mt-5 flex items-baseline gap-3">
               <span className="text-3xl font-bold">{formatBRL(product.price)}</span>
@@ -103,6 +128,11 @@ function ProductDetail() {
               )}
               <span className="text-xs text-muted-foreground">/ {product.unit}</span>
             </div>
+            {product.soldByWeight && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                Valor estimado para o peso escolhido; o total pode variar após a pesagem.
+              </p>
+            )}
 
             <div className="mt-6">
               <h3 className="text-sm font-semibold">Descrição</h3>
@@ -116,27 +146,29 @@ function ProductDetail() {
             <div className="mt-6 hidden items-center gap-3 md:flex">
               <div className="flex h-12 items-center gap-1 rounded-full border border-border bg-card px-1">
                 <button
-                  onClick={() => setQty((q) => Math.max(1, q - 1))}
+                  onClick={() => setSelectedQuantity((current) => Math.max(step, qty - step))}
                   className="grid h-10 w-10 place-items-center rounded-full hover:bg-surface"
                 >
                   <Minus className="h-4 w-4" />
                 </button>
-                <span className="w-8 text-center text-sm font-semibold">{qty}</span>
+                <span className="w-16 text-center text-sm font-semibold">
+                  {formatSaleQuantity(product, qty)}
+                </span>
                 <button
-                  onClick={() => setQty((q) => Math.min(product.stock, q + 1))}
-                  disabled={qty >= product.stock}
+                  onClick={() => setSelectedQuantity(Math.min(product.stock, qty + step))}
+                  disabled={qty + step > product.stock}
                   className="grid h-10 w-10 place-items-center rounded-full hover:bg-surface"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
               </div>
               <button
-                disabled={product.stock <= 0}
+                disabled={product.stock < step}
                 onClick={() => add(product.id, qty)}
                 className="flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-primary text-sm font-semibold text-primary-foreground transition hover:opacity-90 disabled:opacity-50"
               >
                 <ShoppingBag className="h-4 w-4" />
-                {product.stock > 0 ? `Colocar na cesta · ${formatBRL(total)}` : "Indisponível"}
+                {product.stock >= step ? `Colocar na cesta · ${formatBRL(total)}` : "Esgotado"}
               </button>
             </div>
           </div>
@@ -159,26 +191,28 @@ function ProductDetail() {
         <div className="flex items-center gap-3">
           <div className="flex h-12 items-center gap-1 rounded-full border border-border bg-card px-1">
             <button
-              onClick={() => setQty((q) => Math.max(1, q - 1))}
+              onClick={() => setSelectedQuantity(Math.max(step, qty - step))}
               className="grid h-10 w-10 place-items-center rounded-full"
             >
               <Minus className="h-4 w-4" />
             </button>
-            <span className="w-6 text-center text-sm font-semibold">{qty}</span>
+            <span className="w-16 text-center text-sm font-semibold">
+              {formatSaleQuantity(product, qty)}
+            </span>
             <button
-              onClick={() => setQty((q) => Math.min(product.stock, q + 1))}
-              disabled={qty >= product.stock}
+              onClick={() => setSelectedQuantity(Math.min(product.stock, qty + step))}
+              disabled={qty + step > product.stock}
               className="grid h-10 w-10 place-items-center rounded-full"
             >
               <Plus className="h-4 w-4" />
             </button>
           </div>
           <button
-            disabled={product.stock <= 0}
+            disabled={product.stock < step}
             onClick={() => add(product.id, qty)}
             className="flex h-12 flex-1 items-center justify-center gap-2 rounded-full bg-primary text-sm font-semibold text-primary-foreground disabled:opacity-50"
           >
-            {product.stock > 0 ? `Colocar na cesta · ${formatBRL(total)}` : "Indisponível"}
+            {product.stock >= step ? `Colocar na cesta · ${formatBRL(total)}` : "Esgotado"}
           </button>
         </div>
       </div>

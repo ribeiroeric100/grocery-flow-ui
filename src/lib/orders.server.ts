@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { SqlDatabase } from "./database.server";
 export { getDatabase } from "./database.server";
 import type {
@@ -9,12 +9,18 @@ import type {
   OrderStatus,
   Payment,
   PersistedOrder,
+  SubstitutionPreference,
 } from "./order-types";
 import { maxDeliveryFeeCents } from "./store-types";
+import { storeDays } from "./store-types";
+import { normalizeBrazilianPhone } from "./order-validation";
 
 export type CreateOrderInput = {
   form: OrderForm;
+  clientAddress: string;
+  honeypot?: string;
   deliveryMethod: DeliveryMethod;
+  substitutionPreference: SubstitutionPreference;
   payment: Payment;
   cashChangeMode: CashChangeMode;
   cashAmount: string;
@@ -31,7 +37,11 @@ export type OrderErrorCode =
   | "invalid_cash_amount"
   | "cash_below_total"
   | "coupon_category_mismatch"
-  | "total_too_large";
+  | "total_too_large"
+  | "invalid_customer_phone"
+  | "rate_limited"
+  | "spam_detected"
+  | "store_permanently_closed";
 
 export class OrderCreationError extends Error {
   readonly code: OrderErrorCode;
@@ -76,6 +86,29 @@ function matchesCouponScope(category: string, scope: string): boolean {
   return category === scope;
 }
 
+async function isWithinOrderRateLimit(db: SqlDatabase, address: string): Promise<boolean> {
+  const now = new Date();
+  const windowDurationMs = 60 * 60 * 1000;
+  const windowStart = new Date(
+    Math.floor(now.getTime() / windowDurationMs) * windowDurationMs,
+  ).toISOString();
+  const addressHash = createHash("sha256")
+    .update(address || "unknown")
+    .digest("hex");
+  const { rows } = await db.query<{ request_count: number }>(
+    `INSERT INTO order_rate_limits (address_hash, window_start, request_count)
+     VALUES ($1, $2, 1)
+     ON CONFLICT(address_hash, window_start)
+     DO UPDATE SET request_count = order_rate_limits.request_count + 1
+     RETURNING request_count`,
+    [addressHash, windowStart],
+  );
+  await db.query("DELETE FROM order_rate_limits WHERE window_start < $1", [
+    new Date(now.getTime() - 48 * windowDurationMs).toISOString(),
+  ]);
+  return (rows[0]?.request_count ?? 0) <= 20;
+}
+
 async function getEligibleSubtotal(
   db: SqlDatabase,
   scope: string,
@@ -91,8 +124,9 @@ async function getEligibleSubtotal(
     category: string;
     price_cents: number;
     promo_price_cents: number | null;
+    sold_by_weight: number;
   }>(
-    `SELECT id, category, price_cents, promo_price_cents FROM products
+    `SELECT id, category, price_cents, promo_price_cents, sold_by_weight FROM products
      WHERE active = 1 AND id IN (${placeholders})`,
     ids,
   );
@@ -109,7 +143,10 @@ async function getEligibleSubtotal(
       product.promo_price_cents < product.price_cents
         ? product.promo_price_cents
         : product.price_cents;
-    const lineTotal = unitPrice * item.qty;
+    const lineTotal =
+      product.sold_by_weight === 1
+        ? Math.round((unitPrice * item.qty) / 1000)
+        : unitPrice * item.qty;
     subtotalCents += lineTotal;
     if (matchesCouponScope(product.category, scope)) {
       eligibleSubtotalCents += lineTotal;
@@ -127,7 +164,14 @@ export async function validateCoupon(
   | { valid: true; discountCents: number; totalCents: number; minimumOrderCents: number }
   | {
       valid: false;
-      reason: "invalid" | "minimum_order" | "category_mismatch";
+      reason:
+        | "invalid"
+        | "inactive"
+        | "not_started"
+        | "expired"
+        | "exhausted"
+        | "minimum_order"
+        | "category_mismatch";
       minimumOrderCents: number;
     }
 > {
@@ -142,19 +186,50 @@ export async function validateCoupon(
     discount_value: number;
     minimum_order_cents: number;
     category_scope: string;
+    starts_at: string | null;
+    ends_at: string | null;
+    usage_limit: number | null;
+    usage_count: number;
+    active: number;
   }>(
-    `SELECT discount_type, discount_value, minimum_order_cents, category_scope
+    `SELECT discount_type, discount_value, minimum_order_cents, category_scope, starts_at, ends_at,
+            usage_limit, usage_count, active
        FROM coupons
-       WHERE code = $1 AND active = 1
-         AND (starts_at IS NULL OR starts_at <= $2)
-         AND (ends_at IS NULL OR ends_at >= $3)
-         AND (usage_limit IS NULL OR usage_count < usage_limit)`,
-    [normalizedCode, now, now],
+       WHERE code = $1`,
+    [normalizedCode],
   );
   const coupon = rows[0];
 
   if (!coupon) {
     return { valid: false, reason: "invalid", minimumOrderCents: 0 };
+  }
+  if (coupon.active !== 1) {
+    return {
+      valid: false,
+      reason: "inactive",
+      minimumOrderCents: coupon.minimum_order_cents,
+    };
+  }
+  if (coupon.starts_at && coupon.starts_at > now) {
+    return {
+      valid: false,
+      reason: "not_started",
+      minimumOrderCents: coupon.minimum_order_cents,
+    };
+  }
+  if (coupon.ends_at && coupon.ends_at < now) {
+    return {
+      valid: false,
+      reason: "expired",
+      minimumOrderCents: coupon.minimum_order_cents,
+    };
+  }
+  if (coupon.usage_limit !== null && coupon.usage_count >= coupon.usage_limit) {
+    return {
+      valid: false,
+      reason: "exhausted",
+      minimumOrderCents: coupon.minimum_order_cents,
+    };
   }
   const { subtotalCents, eligibleSubtotalCents, eligibleItemCount } = await getEligibleSubtotal(
     db,
@@ -194,6 +269,7 @@ export async function createOrder(
   input: CreateOrderInput,
 ): Promise<PersistedOrder> {
   if (input.items.length === 0) throw new OrderCreationError("empty_order");
+  if (input.honeypot?.trim()) throw new OrderCreationError("spam_detected");
   if (input.payment === "dinheiro" && input.cashChangeMode === null) {
     throw new OrderCreationError("cash_choice_required");
   }
@@ -208,9 +284,15 @@ export async function createOrder(
   }
 
   const now = new Date().toISOString();
+  const normalizedPhone = normalizeBrazilianPhone(input.form.telefone);
+  if (!normalizedPhone) throw new OrderCreationError("invalid_customer_phone");
+  if (!(await isWithinOrderRateLimit(db, input.clientAddress))) {
+    throw new OrderCreationError("rate_limited");
+  }
   const form = Object.fromEntries(
     Object.entries(input.form).map(([key, value]) => [key, value.trim()]),
   ) as OrderForm;
+  form.telefone = normalizedPhone;
   const couponCode = input.couponCode.trim().toUpperCase() || null;
 
   return db.transaction(async (transaction) => {
@@ -226,14 +308,18 @@ export async function createOrder(
         price_cents: number;
         promo_price_cents: number | null;
         stock: number | null;
+        sold_by_weight: number;
       }>(
-        `SELECT id, name, category, unit, price_cents, promo_price_cents, stock
+        `SELECT id, name, category, unit, price_cents, promo_price_cents, stock, sold_by_weight
            FROM products WHERE id = $1 AND active = 1`,
         [productId],
       );
       const product = rows[0];
 
       if (!product) throw new OrderCreationError("product_unavailable");
+      if (product.sold_by_weight === 1 ? qty % 100 !== 0 || qty > 100_000 : qty > 99) {
+        throw new OrderCreationError("product_unavailable");
+      }
       if (product.stock !== null && product.stock < qty) {
         throw new OrderCreationError("insufficient_stock");
       }
@@ -244,7 +330,10 @@ export async function createOrder(
         product.promo_price_cents < product.price_cents
           ? product.promo_price_cents
           : product.price_cents;
-      const lineTotalCents = unitPriceCents * qty;
+      const lineTotalCents =
+        product.sold_by_weight === 1
+          ? Math.round((unitPriceCents * qty) / 1000)
+          : unitPriceCents * qty;
       if (!Number.isSafeInteger(lineTotalCents)) {
         throw new OrderCreationError("product_unavailable");
       }
@@ -254,6 +343,7 @@ export async function createOrder(
         name: product.name,
         category: product.category,
         unit: product.unit,
+        soldByWeight: product.sold_by_weight === 1,
         qty,
         unitPriceCents,
         lineTotalCents,
@@ -318,12 +408,38 @@ export async function createOrder(
       if (usage.rowCount !== 1) throw new OrderCreationError("invalid_coupon");
     }
 
+    const { rows: storeSettingsRows } = await transaction.query<{
+      delivery_fee_cents: number;
+      opening_hours: string;
+      hours_configured: number;
+    }>(
+      "SELECT delivery_fee_cents, opening_hours, hours_configured FROM store_settings WHERE id = 1",
+    );
+    const storeSettings = storeSettingsRows[0];
+    if (storeSettings?.hours_configured === 1) {
+      let openingHours: unknown;
+      try {
+        openingHours = JSON.parse(storeSettings.opening_hours);
+      } catch {
+        throw new Error("Os horários salvos da loja estão inválidos.");
+      }
+      const hasOpenDay =
+        typeof openingHours === "object" &&
+        openingHours !== null &&
+        storeDays.some((day) => {
+          const schedule = (openingHours as Record<string, unknown>)[day];
+          return (
+            typeof schedule === "object" &&
+            schedule !== null &&
+            (schedule as Record<string, unknown>).open === true
+          );
+        });
+      if (!hasOpenDay) throw new OrderCreationError("store_permanently_closed");
+    }
+
     let deliveryFeeCents = 0;
     if (input.deliveryMethod === "delivery") {
-      const { rows } = await transaction.query<{ delivery_fee_cents: number }>(
-        "SELECT delivery_fee_cents FROM store_settings WHERE id = 1",
-      );
-      deliveryFeeCents = rows[0]?.delivery_fee_cents ?? 0;
+      deliveryFeeCents = storeSettings?.delivery_fee_cents ?? 0;
       if (
         !Number.isSafeInteger(deliveryFeeCents) ||
         deliveryFeeCents < 0 ||
@@ -377,9 +493,10 @@ export async function createOrder(
       `INSERT INTO orders (
           order_number, customer_name, customer_phone, street, street_number,
           neighborhood, address_complement, payment, cash_change_mode, delivery_method,
+          substitution_preference,
           delivery_fee_cents, cash_amount_cents, subtotal_cents, discount_cents, total_cents,
           coupon_code, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
         RETURNING id`,
       [
         number,
@@ -392,6 +509,7 @@ export async function createOrder(
         input.payment,
         input.cashChangeMode,
         input.deliveryMethod,
+        input.substitutionPreference,
         deliveryFeeCents,
         cashAmountCents,
         subtotalCents,
@@ -406,14 +524,16 @@ export async function createOrder(
     for (const item of orderItems) {
       await transaction.query(
         `INSERT INTO order_items (
-        order_id, product_id, product_name, category, unit, quantity, unit_price_cents, line_total_cents
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        order_id, product_id, product_name, category, unit, sold_by_weight, quantity,
+        unit_price_cents, line_total_cents
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [
           orderId,
           item.productId,
           item.name,
           item.category,
           item.unit,
+          item.soldByWeight ? 1 : 0,
           item.qty,
           item.unitPriceCents,
           item.lineTotalCents,
@@ -425,6 +545,7 @@ export async function createOrder(
       number,
       form,
       deliveryMethod: input.deliveryMethod,
+      substitutionPreference: input.substitutionPreference,
       payment: input.payment,
       cashChangeMode: input.cashChangeMode,
       cashAmountCents,
@@ -467,6 +588,7 @@ export async function listManagedOrders(
     cash_change_mode: CashChangeMode;
     cash_amount_cents: number | null;
     delivery_method: DeliveryMethod;
+    substitution_preference: SubstitutionPreference;
     subtotal_cents: number;
     discount_cents: number;
     delivery_fee_cents: number;
@@ -477,8 +599,8 @@ export async function listManagedOrders(
   }>(
     `SELECT id, order_number, customer_name, customer_phone, street, street_number,
               neighborhood, address_complement, payment, cash_change_mode,
-              cash_amount_cents, delivery_method, subtotal_cents, discount_cents, total_cents,
-              delivery_fee_cents, coupon_code, status, created_at
+              cash_amount_cents, delivery_method, substitution_preference, subtotal_cents,
+              discount_cents, total_cents, delivery_fee_cents, coupon_code, status, created_at
        FROM orders ${dateCondition} ORDER BY created_at DESC, id DESC ${resultLimit}`,
     dateValues,
   );
@@ -490,6 +612,7 @@ export async function listManagedOrders(
     product_name: string;
     category: string | null;
     unit: string;
+    sold_by_weight: number;
     quantity: number;
     unit_price_cents: number;
     line_total_cents: number;
@@ -499,7 +622,8 @@ export async function listManagedOrders(
     const orderIds = rows.slice(offset, offset + 500).map((row) => row.id);
     const placeholders = orderIds.map((_, index) => `$${index + 1}`).join(", ");
     const itemResults = await db.query<OrderItemRow>(
-      `SELECT order_id, product_id, product_name, category, unit, quantity, unit_price_cents, line_total_cents
+      `SELECT order_id, product_id, product_name, category, unit, sold_by_weight, quantity,
+              unit_price_cents, line_total_cents
        FROM order_items WHERE order_id IN (${placeholders}) ORDER BY id`,
       orderIds,
     );
@@ -530,6 +654,7 @@ export async function listManagedOrders(
       },
       payment: row.payment,
       deliveryMethod: row.delivery_method,
+      substitutionPreference: row.substitution_preference,
       cashChangeMode: row.cash_change_mode,
       cashAmountCents: row.cash_amount_cents,
       items: items.map((item) => ({
@@ -537,6 +662,7 @@ export async function listManagedOrders(
         name: item.product_name,
         category: item.category ?? "",
         unit: item.unit,
+        soldByWeight: item.sold_by_weight === 1,
         qty: item.quantity,
         unitPriceCents: item.unit_price_cents,
         lineTotalCents: item.line_total_cents,
@@ -562,7 +688,10 @@ export function updateManagedOrderStatus(
       id: number | string;
       status: string;
       coupon_code: string | null;
-    }>("SELECT id, status, coupon_code FROM orders WHERE order_number = $1", [orderNumber]);
+      delivery_method: DeliveryMethod;
+    }>("SELECT id, status, coupon_code, delivery_method FROM orders WHERE order_number = $1", [
+      orderNumber,
+    ]);
     const current = result.rows[0];
     if (!current) throw new OrderManagementError("not_found");
     if (!orderStatuses.includes(current.status as OrderStatus)) {
@@ -572,12 +701,21 @@ export function updateManagedOrderStatus(
     if (current.status === "cancelado" || current.status === "entregue" || nextStatus === "novo") {
       throw new OrderManagementError("invalid_transition");
     }
+    if (nextStatus === "saiu_para_entrega" && current.delivery_method !== "delivery") {
+      throw new OrderManagementError("invalid_transition");
+    }
 
     const currentStep = orderStatuses.indexOf(current.status as OrderStatus);
     const nextStep = orderStatuses.indexOf(nextStatus);
     if (nextStatus !== "cancelado" && nextStep <= currentStep) {
       throw new OrderManagementError("invalid_transition");
     }
+
+    const transition = await transaction.query(
+      "UPDATE orders SET status = $1 WHERE id = $2 AND status = $3",
+      [nextStatus, current.id, current.status],
+    );
+    if (transition.rowCount !== 1) throw new OrderManagementError("invalid_transition");
 
     if (nextStatus === "cancelado") {
       const { rows: items } = await transaction.query<{ product_id: string; quantity: number }>(
@@ -600,10 +738,5 @@ export function updateManagedOrderStatus(
         );
       }
     }
-
-    await transaction.query("UPDATE orders SET status = $1 WHERE id = $2", [
-      nextStatus,
-      current.id,
-    ]);
   });
 }

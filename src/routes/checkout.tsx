@@ -3,10 +3,12 @@ import { CreditCard, Banknote, QrCode, MapPin, User, Store } from "lucide-react"
 import { useEffect, useRef, useState } from "react";
 import { Header } from "@/components/Header";
 import { useCart } from "@/lib/cart";
-import { formatBRL } from "@/lib/products";
+import { formatBRL, formatQuantity, getQuantityTotal } from "@/lib/products";
 import { createOrderFn, validateCouponFn } from "@/lib/api/order.functions";
 import { getStoreSettingsFn } from "@/lib/api/store-management.functions";
-import type { CashChangeMode, DeliveryMethod } from "@/lib/order-types";
+import type { CashChangeMode, DeliveryMethod, SubstitutionPreference } from "@/lib/order-types";
+import { formatBrazilianPhone, isValidBrazilianPhone } from "@/lib/order-validation";
+import { isStoreOpenNow, storeDays, type StoreSettings } from "@/lib/store-types";
 
 export const Route = createFileRoute("/checkout")({
   head: () => ({ meta: [{ title: "Checkout · Verdemar" }] }),
@@ -22,6 +24,9 @@ function CheckoutPage() {
   const [discountCents, setDiscountCents] = useState(0);
   const [deliveryFeeCents, setDeliveryFeeCents] = useState<number | null>(null);
   const [deliveryFeeError, setDeliveryFeeError] = useState("");
+  const [storeSettings, setStoreSettings] = useState<StoreSettings | null>(null);
+  const [storeSettingsError, setStoreSettingsError] = useState("");
+  const [currentTime, setCurrentTime] = useState(() => new Date());
 
   const [form, setForm] = useState({
     nome: "",
@@ -34,10 +39,15 @@ function CheckoutPage() {
   });
   const [payment, setPayment] = useState<Payment>("pix");
   const [deliveryMethod, setDeliveryMethod] = useState<DeliveryMethod>("delivery");
+  const [substitutionPreference, setSubstitutionPreference] =
+    useState<SubstitutionPreference>("contact");
   const [cashChangeMode, setCashChangeMode] = useState<CashChangeMode>(null);
   const [submitError, setSubmitError] = useState("");
+  const [couponIssue, setCouponIssue] = useState("");
+  const [customerDataConfirmed, setCustomerDataConfirmed] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [couponCode, setCouponCode] = useState("");
+  const [honeypot, setHoneypot] = useState("");
   const totalCents = Math.max(
     0,
     Math.round(subtotal * 100) -
@@ -45,16 +55,28 @@ function CheckoutPage() {
       (deliveryMethod === "delivery" ? (deliveryFeeCents ?? 0) : 0),
   );
   const total = totalCents / 100;
+  const storeIsPermanentlyClosed = Boolean(
+    storeSettings?.hoursConfigured && storeDays.every((day) => !storeSettings.hours[day].open),
+  );
+  const storeIsOpen = storeSettings?.hoursConfigured
+    ? isStoreOpenNow(storeSettings.hours, currentTime)
+    : null;
 
   useEffect(() => {
     let active = true;
     void getStoreSettingsFn()
       .then((settings) => {
-        if (active) setDeliveryFeeCents(settings.deliveryFeeCents);
+        if (active) {
+          setStoreSettings(settings);
+          setDeliveryFeeCents(settings.deliveryFeeCents);
+        }
       })
       .catch((error) => {
-        console.error("Não foi possível carregar a taxa de entrega.", error);
+        console.error("Não foi possível carregar as configurações da loja.", error);
         if (active) {
+          setStoreSettingsError(
+            "Não foi possível consultar os horários da loja. Atualize a página antes de confirmar.",
+          );
           setDeliveryFeeError(
             "Não foi possível consultar a taxa de entrega. Atualize a página ou escolha buscar na loja.",
           );
@@ -63,6 +85,11 @@ function CheckoutPage() {
     return () => {
       active = false;
     };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setCurrentTime(new Date()), 60_000);
+    return () => window.clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -83,6 +110,7 @@ function CheckoutPage() {
   useEffect(() => {
     if (!couponCode) {
       setDiscountCents(0);
+      setCouponIssue("");
       return;
     }
     const timer = window.setTimeout(() => {
@@ -92,10 +120,30 @@ function CheckoutPage() {
           items: detailed.map(({ product, qty }) => ({ id: product.id, qty })),
         },
       })
-        .then((result) => setDiscountCents(result.valid ? result.discountCents : 0))
+        .then((result) => {
+          setDiscountCents(result.valid ? result.discountCents : 0);
+          setCouponIssue(
+            result.valid
+              ? ""
+              : result.reason === "minimum_order"
+                ? `O pedido mínimo para este cupom é ${formatBRL(result.minimumOrderCents / 100)}.`
+                : result.reason === "category_mismatch"
+                  ? "Este cupom não se aplica aos produtos atuais."
+                  : result.reason === "inactive"
+                    ? "Este cupom foi desativado pela loja."
+                    : result.reason === "not_started"
+                      ? "Este cupom ainda não está válido."
+                      : result.reason === "expired"
+                        ? "Este cupom expirou."
+                        : result.reason === "exhausted"
+                          ? "Este cupom atingiu o limite de utilizações."
+                          : "Este cupom não foi encontrado.",
+          );
+        })
         .catch((error) => {
           console.error("Não foi possível atualizar o desconto do checkout.", error);
           setDiscountCents(0);
+          setCouponIssue("Não foi possível validar o cupom. Remova-o ou tente novamente.");
         });
     }, 300);
     return () => window.clearTimeout(timer);
@@ -103,6 +151,7 @@ function CheckoutPage() {
 
   const update = (k: keyof typeof form, v: string) => {
     setForm((f) => ({ ...f, [k]: v }));
+    if (k !== "troco") setCustomerDataConfirmed(false);
     setSubmitError("");
   };
 
@@ -127,16 +176,36 @@ function CheckoutPage() {
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError("");
+    if (!storeSettings) {
+      setSubmitError(
+        storeSettingsError ||
+          "Aguarde o carregamento das configurações da loja antes de confirmar.",
+      );
+      return;
+    }
+    if (storeIsPermanentlyClosed) {
+      setSubmitError("A loja está sem horários de atendimento abertos e não pode receber pedidos.");
+      return;
+    }
     if (deliveryMethod === "delivery" && deliveryFeeCents === null) {
       setSubmitError(
         deliveryFeeError || "Aguarde o carregamento da taxa de entrega antes de confirmar.",
       );
       return;
     }
+    if (!isValidBrazilianPhone(form.telefone)) {
+      setSubmitError("Informe um telefone celular ou fixo válido, com DDD.");
+      return;
+    }
+    if (!customerDataConfirmed) {
+      setSubmitError("Confira e confirme seu nome, telefone e endereço antes de finalizar.");
+      return;
+    }
     setIsSubmitting(true);
     try {
       const result = await createOrderFn({
         data: {
+          honeypot,
           form: {
             nome: form.nome,
             telefone: form.telefone,
@@ -146,6 +215,7 @@ function CheckoutPage() {
             complemento: form.complemento,
           },
           deliveryMethod,
+          substitutionPreference,
           payment,
           cashChangeMode: payment === "dinheiro" ? cashChangeMode : null,
           cashAmount: payment === "dinheiro" && cashChangeMode === "change" ? form.troco : "",
@@ -164,6 +234,12 @@ function CheckoutPage() {
           invalid_cash_amount: "Informe uma opção e um valor de troco válidos.",
           cash_below_total: "O valor para troco não pode ser menor que o total do pedido.",
           total_too_large: "O total do pedido excede o limite permitido. Revise os itens da cesta.",
+          invalid_customer_phone: "Informe um telefone celular ou fixo válido, com DDD.",
+          rate_limited:
+            "Muitos pedidos foram enviados desta conexão recentemente. Aguarde um pouco e tente novamente.",
+          spam_detected: "Não foi possível registrar o pedido. Revise os dados e tente novamente.",
+          store_permanently_closed:
+            "A loja está sem horários de atendimento abertos e não pode receber pedidos.",
         } satisfies Record<string, string>;
         setSubmitError(messages[result.errorCode]);
         return;
@@ -224,17 +300,61 @@ function CheckoutPage() {
               {submitError}
             </p>
           )}
+          {storeSettings && storeSettings.hoursConfigured && (
+            <p
+              className={`rounded-xl p-3 text-sm ${
+                storeIsPermanentlyClosed
+                  ? "border border-destructive/30 bg-destructive/10 text-destructive"
+                  : storeIsOpen
+                    ? "border border-primary/30 bg-primary-soft text-accent-foreground"
+                    : "border border-amber-500/30 bg-amber-50 text-amber-900"
+              }`}
+              role={storeIsPermanentlyClosed ? "alert" : "status"}
+            >
+              {storeIsPermanentlyClosed
+                ? "A loja não tem nenhum dia com atendimento cadastrado e não pode receber pedidos."
+                : storeIsOpen
+                  ? "A loja está aberta agora."
+                  : "A loja está fechada agora. Seu pedido será recebido, mas a confirmação pode demorar até o próximo horário de atendimento."}
+            </p>
+          )}
+          {storeSettingsError && (
+            <p className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive" role="alert">
+              {storeSettingsError}
+            </p>
+          )}
+          <label
+            className="pointer-events-none absolute -left-[10000px] h-px w-px overflow-hidden"
+            aria-hidden="true"
+          >
+            Site
+            <input
+              name="website"
+              value={honeypot}
+              onChange={(event) => setHoneypot(event.target.value)}
+              tabIndex={-1}
+              autoComplete="off"
+            />
+          </label>
 
           <section className="rounded-2xl border border-border bg-card p-4 sm:p-5">
             <h2 className="text-lg font-semibold">Resumo da cesta</h2>
+            {detailed.some(({ product }) => product.soldByWeight) && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                Os valores dos produtos por peso são estimados; o total pode variar após a pesagem.
+              </p>
+            )}
             <ul className="mt-3 space-y-2">
               {detailed.map(({ product, qty }) => (
                 <li key={product.id} className="flex items-center justify-between gap-4 text-sm">
                   <span className="min-w-0 truncate">
-                    <span className="text-muted-foreground">{qty}x</span> {product.name} (
-                    {product.unit})
+                    {product.soldByWeight
+                      ? `${formatQuantity(product, qty)} ${product.name}`
+                      : `${qty}x ${product.name} (${product.unit})`}
                   </span>
-                  <span className="shrink-0 font-semibold">{formatBRL(product.price * qty)}</span>
+                  <span className="shrink-0 font-semibold">
+                    {formatBRL(getQuantityTotal(product, qty))}
+                  </span>
                 </li>
               ))}
             </ul>
@@ -261,9 +381,33 @@ function CheckoutPage() {
               <span className="text-xl font-bold">{formatBRL(total)}</span>
             </div>
             {couponCode && (
-              <p className="mt-1 text-xs text-muted-foreground">
-                Cupom {couponCode} será validado ao registrar o pedido.
-              </p>
+              <div
+                className={`mt-2 flex items-start justify-between gap-3 text-xs ${
+                  couponIssue ? "text-destructive" : "text-muted-foreground"
+                }`}
+                role={couponIssue ? "alert" : "status"}
+              >
+                <span>
+                  {couponIssue || `Cupom ${couponCode} será validado ao registrar o pedido.`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      sessionStorage.removeItem("verdemar_coupon");
+                      setCouponCode("");
+                      setCouponIssue("");
+                      setDiscountCents(0);
+                    } catch (error) {
+                      console.error("Não foi possível remover o cupom salvo.", error);
+                      setSubmitError("Não foi possível remover o cupom salvo. Tente novamente.");
+                    }
+                  }}
+                  className="shrink-0 font-semibold underline underline-offset-2"
+                >
+                  Remover
+                </button>
+              </div>
             )}
           </section>
 
@@ -279,10 +423,17 @@ function CheckoutPage() {
               <Field
                 label="WhatsApp"
                 value={form.telefone}
-                onChange={(v) => update("telefone", v)}
+                onChange={(v) => update("telefone", formatBrazilianPhone(v))}
                 placeholder="(11) 99999-9999"
                 required
+                type="tel"
+                inputMode="tel"
               />
+              {form.telefone && !isValidBrazilianPhone(form.telefone) && (
+                <p className="text-xs text-destructive sm:col-span-2" role="status">
+                  Digite um telefone válido com DDD.
+                </p>
+              )}
             </div>
           </Section>
 
@@ -290,13 +441,19 @@ function CheckoutPage() {
             <div className="grid gap-3 sm:grid-cols-2">
               <PayOption
                 active={deliveryMethod === "delivery"}
-                onClick={() => setDeliveryMethod("delivery")}
+                onClick={() => {
+                  setDeliveryMethod("delivery");
+                  setCustomerDataConfirmed(false);
+                }}
                 icon={<MapPin className="h-5 w-5" />}
                 label="Receber em casa"
               />
               <PayOption
                 active={deliveryMethod === "pickup"}
-                onClick={() => setDeliveryMethod("pickup")}
+                onClick={() => {
+                  setDeliveryMethod("pickup");
+                  setCustomerDataConfirmed(false);
+                }}
                 icon={<Store className="h-5 w-5" />}
                 label="Buscar na loja"
               />
@@ -357,6 +514,61 @@ function CheckoutPage() {
               </p>
             )}
           </Section>
+
+          <section className="rounded-2xl border border-border bg-card p-4">
+            <h2 className="text-sm font-semibold">Confira seus dados</h2>
+            <p className="mt-2 text-sm">
+              {form.nome || "Nome não informado"} · {form.telefone || "Telefone não informado"}
+            </p>
+            {deliveryMethod === "delivery" && (
+              <p className="mt-1 text-sm text-muted-foreground">
+                {[form.rua, form.numero, form.bairro].filter(Boolean).join(", ") ||
+                  "Endereço não informado"}
+                {form.complemento ? ` · ${form.complemento}` : ""}
+              </p>
+            )}
+            <label className="mt-3 flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={customerDataConfirmed}
+                onChange={(event) => setCustomerDataConfirmed(event.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-primary"
+              />
+              <span>Confirmo que meu nome, telefone e endereço estão corretos.</span>
+            </label>
+          </section>
+
+          <section className="rounded-2xl border border-border bg-card p-4">
+            <h2 className="text-sm font-semibold">Se faltar algum item</h2>
+            <div className="mt-3 grid gap-2 sm:grid-cols-3">
+              {(
+                [
+                  ["contact", "Fale comigo antes"],
+                  ["similar", "Pode substituir por similar"],
+                  ["remove", "Retire o item do pedido"],
+                ] as const
+              ).map(([preference, label]) => (
+                <label
+                  key={preference}
+                  className={`flex min-h-12 cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-sm ${
+                    substitutionPreference === preference
+                      ? "border-primary bg-primary-soft font-semibold"
+                      : "border-border"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="substitutionPreference"
+                    value={preference}
+                    checked={substitutionPreference === preference}
+                    onChange={() => setSubstitutionPreference(preference)}
+                    className="h-4 w-4 accent-primary"
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+          </section>
 
           <Section icon={<CreditCard className="h-4 w-4" />} title="Forma de pagamento">
             <div className="grid grid-cols-3 gap-2 sm:gap-3">
@@ -450,7 +662,13 @@ function CheckoutPage() {
           </p>
           <button
             type="submit"
-            disabled={isSubmitting || (deliveryMethod === "delivery" && deliveryFeeCents === null)}
+            disabled={
+              isSubmitting ||
+              !storeSettings ||
+              storeIsPermanentlyClosed ||
+              Boolean(storeSettingsError) ||
+              (deliveryMethod === "delivery" && deliveryFeeCents === null)
+            }
             className="flex min-h-14 w-full items-center justify-center rounded-xl bg-primary px-5 py-3 text-base font-bold text-primary-foreground transition hover:brightness-110 disabled:cursor-wait disabled:opacity-60"
           >
             {isSubmitting ? "Registrando pedido..." : `Confirmar pedido · ${formatBRL(total)}`}
@@ -489,12 +707,16 @@ function Field({
   onChange,
   placeholder,
   required,
+  type = "text",
+  inputMode,
 }: {
   label: string;
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
   required?: boolean;
+  type?: "text" | "tel";
+  inputMode?: "text" | "tel";
 }) {
   return (
     <label className="block">
@@ -502,6 +724,8 @@ function Field({
         {label}
       </span>
       <input
+        type={type}
+        inputMode={inputMode}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}

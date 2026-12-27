@@ -33,7 +33,7 @@ export const getAdminPushPublicKeyFn = createServerFn({ method: "POST" })
   .validator(emptySchema)
   .handler(async () => {
     await assertAdminSession();
-    return getPushPublicKey();
+    return getPushPublicKey(getDatabase());
   });
 
 export const saveAdminPushSubscriptionFn = createServerFn({ method: "POST" })

@@ -1,7 +1,8 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { clearSession, getSession, updateSession } from "@tanstack/react-start/server";
+import { getDatabase } from "./database.server";
 
 type AdminSession = { authenticated: boolean };
 type LoginAttempt = {
@@ -15,8 +16,6 @@ const attemptWindowMs = 15 * 60 * 1000;
 const maximumAttempts = 5;
 const lockoutMs = 15 * 60 * 1000;
 const loginAttempts = new Map<string, LoginAttempt>();
-
-let cachedSessionSecret: string | undefined;
 
 function adminDataPath(fileName: string): string {
   return resolve(process.env.VERDEMAR_ADMIN_DATA_DIR?.trim() || "data", fileName);
@@ -33,71 +32,71 @@ function readSecret(path: string, pattern: RegExp): string | undefined {
   }
 }
 
-function createSecretFile(path: string, value: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, value, { encoding: "utf8", flag: "wx", mode: 0o600 });
+async function getStoredSecret(name: string): Promise<string | undefined> {
+  const { rows } = await getDatabase().query<{ secret_value: string }>(
+    "SELECT secret_value FROM admin_secrets WHERE secret_name = $1",
+    [name],
+  );
+  return rows[0]?.secret_value;
 }
 
-function getAdminPin(): string {
-  const pinPath = adminDataPath("admin-pin.txt");
-  let pin = readSecret(pinPath, /^\d{6}$/);
+async function saveStoredSecret(name: string, value: string): Promise<void> {
+  await getDatabase().query(
+    `INSERT INTO admin_secrets (secret_name, secret_value) VALUES ($1, $2)
+     ON CONFLICT(secret_name) DO UPDATE SET secret_value = excluded.secret_value`,
+    [name, value],
+  );
+}
 
-  if (!pin) {
-    const configuredPin = process.env.VERDEMAR_ADMIN_PIN?.trim();
-    if (configuredPin && !/^\d{6}$/.test(configuredPin)) {
-      throw new Error("VERDEMAR_ADMIN_PIN precisa conter exatamente seis dígitos.");
-    }
-    const generatedPin =
-      configuredPin ?? randomInt(0, 1_000_000).toString().padStart(pinLength, "0");
-    try {
-      createSecretFile(pinPath, generatedPin);
-      pin = generatedPin;
-      console.info("[Verdemar] PIN inicial do painel criado em data/admin-pin.txt.");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      pin = readSecret(pinPath, /^\d{6}$/);
-      if (!pin) throw new Error("Não foi possível inicializar o PIN do painel.");
-    }
+async function getAdminPin(): Promise<string> {
+  const storedPin = await getStoredSecret("admin_pin");
+  if (storedPin !== undefined) {
+    if (!/^\d{6}$/.test(storedPin)) throw new Error("O PIN salvo no banco está inválido.");
+    return storedPin;
   }
 
+  const configuredPin = process.env.VERDEMAR_ADMIN_PIN?.trim();
+  if (configuredPin && !/^\d{6}$/.test(configuredPin)) {
+    throw new Error("VERDEMAR_ADMIN_PIN precisa conter exatamente seis dígitos.");
+  }
+  const legacyPin = readSecret(adminDataPath("admin-pin.txt"), /^\d{6}$/);
+  const initialPin =
+    legacyPin ?? configuredPin ?? randomInt(0, 1_000_000).toString().padStart(pinLength, "0");
+  await getDatabase().query(
+    "INSERT INTO admin_secrets (secret_name, secret_value) VALUES ($1, $2) ON CONFLICT(secret_name) DO NOTHING",
+    ["admin_pin", initialPin],
+  );
+  const pin = await getStoredSecret("admin_pin");
+  if (!pin || !/^\d{6}$/.test(pin))
+    throw new Error("Não foi possível inicializar o PIN do painel.");
+  if (!legacyPin && !configuredPin)
+    console.info("[Verdemar] PIN inicial do painel salvo no banco.");
   return pin;
 }
 
-function setAdminPin(pin: string): void {
-  const pinPath = adminDataPath("admin-pin.txt");
-  mkdirSync(dirname(pinPath), { recursive: true });
-  writeFileSync(pinPath, pin, { encoding: "utf8", mode: 0o600 });
-}
+async function getSessionSecret(): Promise<string> {
+  const storedSecret = await getStoredSecret("admin_session_secret");
+  if (storedSecret !== undefined) return storedSecret;
 
-function getSessionSecret(): string {
-  if (cachedSessionSecret) return cachedSessionSecret;
-  const secretPath = adminDataPath("admin-session-secret.txt");
-  let secret = readSecret(secretPath, /^[a-f0-9]{64}$/);
-
-  if (!secret) {
-    const configuredSecret = process.env.VERDEMAR_ADMIN_SESSION_SECRET?.trim();
-    if (configuredSecret && configuredSecret.length < 32) {
-      throw new Error("VERDEMAR_ADMIN_SESSION_SECRET precisa conter ao menos 32 caracteres.");
-    }
-    const generatedSecret = configuredSecret ?? randomBytes(32).toString("hex");
-    try {
-      createSecretFile(secretPath, generatedSecret);
-      secret = generatedSecret;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      secret = readSecret(secretPath, /^[a-f0-9]{64}$/);
-      if (!secret) throw new Error("Não foi possível inicializar a sessão do painel.");
-    }
+  const configuredSecret = process.env.VERDEMAR_ADMIN_SESSION_SECRET?.trim();
+  if (configuredSecret && configuredSecret.length < 32) {
+    throw new Error("VERDEMAR_ADMIN_SESSION_SECRET precisa conter ao menos 32 caracteres.");
   }
-
-  cachedSessionSecret = secret;
-  return secret;
+  const legacySecret = readSecret(adminDataPath("admin-session-secret.txt"), /^[a-f0-9]{64}$/);
+  const secret = legacySecret ?? configuredSecret ?? randomBytes(32).toString("hex");
+  await getDatabase().query(
+    "INSERT INTO admin_secrets (secret_name, secret_value) VALUES ($1, $2) ON CONFLICT(secret_name) DO NOTHING",
+    ["admin_session_secret", secret],
+  );
+  const persistedSecret = await getStoredSecret("admin_session_secret");
+  if (!persistedSecret) throw new Error("Não foi possível inicializar a sessão do painel.");
+  return persistedSecret;
 }
 
-function sessionConfig() {
+async function sessionConfig() {
   return {
     name: "verdemar-admin",
-    password: getSessionSecret(),
+    password: await getSessionSecret(),
     maxAge: 60 * 60 * 24 * 7,
     cookie: {
       httpOnly: true,
@@ -114,28 +113,28 @@ function matchesPin(candidate: string, expected: string): boolean {
   return timingSafeEqual(candidateHash, expectedHash);
 }
 
-export function ensureAdminPin(): void {
-  getAdminPin();
+export async function ensureAdminPin(): Promise<void> {
+  await getAdminPin();
 }
 
-export function authenticateAdminPin(
+export async function authenticateAdminPin(
   pin: string,
   clientAddress: string,
-): { ok: true } | { ok: false; locked: boolean } {
+): Promise<{ ok: true } | { ok: false; locked: boolean }> {
   const now = Date.now();
   let attempt = loginAttempts.get(clientAddress);
-
-  if (attempt?.blockedUntil && attempt.blockedUntil > now) {
-    return { ok: false, locked: true };
-  }
 
   if (!attempt || now - attempt.startedAt >= attemptWindowMs) {
     attempt = { count: 0, startedAt: now, blockedUntil: 0 };
   }
 
-  if (matchesPin(pin, getAdminPin())) {
+  if (matchesPin(pin, await getAdminPin())) {
     loginAttempts.delete(clientAddress);
     return { ok: true };
+  }
+
+  if (attempt.blockedUntil > now) {
+    return { ok: false, locked: true };
   }
 
   attempt.count += 1;
@@ -154,17 +153,17 @@ export function authenticateAdminPin(
 }
 
 export async function getAdminSession(): Promise<boolean> {
-  ensureAdminPin();
-  const session = await getSession<AdminSession>(sessionConfig());
+  await ensureAdminPin();
+  const session = await getSession<AdminSession>(await sessionConfig());
   return session.data.authenticated === true;
 }
 
 export async function startAdminSession(): Promise<void> {
-  await updateSession<AdminSession>(sessionConfig(), { authenticated: true });
+  await updateSession<AdminSession>(await sessionConfig(), { authenticated: true });
 }
 
 export async function endAdminSession(): Promise<void> {
-  await clearSession(sessionConfig());
+  await clearSession(await sessionConfig());
 }
 
 export async function assertAdminSession(): Promise<void> {
@@ -172,7 +171,7 @@ export async function assertAdminSession(): Promise<void> {
 }
 
 export async function changeAdminPin(currentPin: string, nextPin: string): Promise<boolean> {
-  if (!matchesPin(currentPin, getAdminPin())) return false;
-  setAdminPin(nextPin);
+  if (!matchesPin(currentPin, await getAdminPin())) return false;
+  await saveStoredSecret("admin_pin", nextPin);
   return true;
 }

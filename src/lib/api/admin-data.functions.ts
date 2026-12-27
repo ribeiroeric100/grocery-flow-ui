@@ -4,6 +4,7 @@ import { assertAdminSession } from "../admin-auth.server";
 import {
   createDatabaseBackup,
   DatabaseBackupError,
+  importOrdersFromBackup,
   restoreDatabaseBackup,
 } from "../database-backup.server";
 
@@ -29,6 +30,21 @@ export const restoreDatabaseBackupFn = createServerFn({ method: "POST" })
     await assertAdminSession();
     try {
       await restoreDatabaseBackup(data.contentBase64);
+      return { ok: true as const };
+    } catch (error) {
+      if (error instanceof DatabaseBackupError) {
+        return { ok: false as const, errorCode: "invalid_backup" as const };
+      }
+      throw error;
+    }
+  });
+
+export const importOrdersFromBackupFn = createServerFn({ method: "POST" })
+  .validator(restoreBackupSchema)
+  .handler(async ({ data }) => {
+    await assertAdminSession();
+    try {
+      await importOrdersFromBackup(data.contentBase64);
       return { ok: true as const };
     } catch (error) {
       if (error instanceof DatabaseBackupError) {

@@ -5,7 +5,7 @@ import { Header } from "@/components/Header";
 import { BottomNav } from "@/components/BottomNav";
 import { ProductThumb } from "@/components/ProductThumb";
 import { useCart } from "@/lib/cart";
-import { formatBRL } from "@/lib/products";
+import { formatBRL, formatSaleQuantity, getQuantityStep, getQuantityTotal } from "@/lib/products";
 import { validateCouponFn } from "@/lib/api/order.functions";
 
 export const Route = createFileRoute("/carrinho")({
@@ -14,15 +14,24 @@ export const Route = createFileRoute("/carrinho")({
 });
 
 function CartPage() {
-  const { detailed, subtotal, setQty, remove, count } = useCart();
+  const { detailed, subtotal, setQty, remove, count, products, ready, replaceWith } = useCart();
   const [coupon, setCoupon] = useState("");
+  const [lastOrderItems, setLastOrderItems] = useState<{ id: string; qty: number }[] | null>(null);
+  const [repeatNotice, setRepeatNotice] = useState("");
   const [applied, setApplied] = useState<string | null>(null);
   const [couponError, setCouponError] = useState("");
   const [couponPreview, setCouponPreview] = useState<
     | { valid: true; discountCents: number; totalCents: number }
     | {
         valid: false;
-        reason: "invalid" | "minimum_order" | "category_mismatch";
+        reason:
+          | "invalid"
+          | "inactive"
+          | "not_started"
+          | "expired"
+          | "exhausted"
+          | "minimum_order"
+          | "category_mismatch";
         minimumOrderCents: number;
       }
     | null
@@ -38,6 +47,33 @@ function CartPage() {
     } catch (error) {
       console.error("Não foi possível ler o cupom salvo.", error);
       setCouponError("Não foi possível ler o cupom salvo. Tente novamente.");
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("verdemar_last_order_items");
+      if (!saved) return;
+      const parsed: unknown = JSON.parse(saved);
+      if (
+        !Array.isArray(parsed) ||
+        !parsed.every(
+          (item) =>
+            typeof item === "object" &&
+            item !== null &&
+            "id" in item &&
+            typeof item.id === "string" &&
+            "qty" in item &&
+            typeof item.qty === "number" &&
+            Number.isSafeInteger(item.qty) &&
+            item.qty > 0,
+        )
+      ) {
+        throw new Error("O último pedido salvo não é válido.");
+      }
+      setLastOrderItems(parsed);
+    } catch (error) {
+      console.error("Não foi possível recuperar o último pedido salvo.", error);
     }
   }, []);
 
@@ -81,7 +117,15 @@ function CartPage() {
                 ? `Pedido mínimo de ${formatBRL(result.minimumOrderCents / 100)}.`
                 : result.reason === "category_mismatch"
                   ? "O cupom não se aplica aos produtos desta cesta."
-                  : "Cupom inválido, expirado ou esgotado.",
+                  : result.reason === "inactive"
+                    ? "Este cupom foi desativado pela loja."
+                    : result.reason === "not_started"
+                      ? "Este cupom ainda não está válido."
+                      : result.reason === "expired"
+                        ? "Este cupom expirou."
+                        : result.reason === "exhausted"
+                          ? "Este cupom atingiu o limite de utilizações."
+                          : "Cupom não encontrado.",
             );
           }
         })
@@ -128,6 +172,42 @@ function CartPage() {
             </div>
             <p className="mt-4 text-sm font-semibold">Seu carrinho está vazio</p>
             <p className="text-xs text-muted-foreground">Adicione produtos para continuar.</p>
+            {lastOrderItems && (
+              <div className="mt-5">
+                <button
+                  type="button"
+                  disabled={!ready}
+                  onClick={() => {
+                    const available = lastOrderItems.filter((item) =>
+                      products.some((product) => product.id === item.id && product.stock > 0),
+                    );
+                    if (available.length === 0) {
+                      setRepeatNotice("Nenhum produto do último pedido está disponível agora.");
+                      return;
+                    }
+                    const unavailableCount = lastOrderItems.length - available.length;
+                    const limited = available.some(
+                      (item) =>
+                        item.qty > (products.find((product) => product.id === item.id)?.stock ?? 0),
+                    );
+                    replaceWith(available);
+                    setRepeatNotice(
+                      unavailableCount > 0 || limited
+                        ? "O carrinho foi preenchido com os produtos disponíveis e ajustado ao estoque atual."
+                        : "Último pedido adicionado ao carrinho.",
+                    );
+                  }}
+                  className="inline-flex min-h-11 items-center justify-center rounded-full border border-primary px-5 text-sm font-semibold text-primary disabled:opacity-50"
+                >
+                  Repetir último pedido
+                </button>
+                {repeatNotice && (
+                  <p className="mt-2 text-xs text-muted-foreground" role="status">
+                    {repeatNotice}
+                  </p>
+                )}
+              </div>
+            )}
             <Link
               to="/produtos"
               className="mt-5 inline-flex items-center gap-1.5 rounded-full bg-primary px-5 py-2.5 text-sm font-semibold text-primary-foreground"
@@ -138,54 +218,61 @@ function CartPage() {
         ) : (
           <div className="mt-5 grid gap-5 md:grid-cols-[1fr_360px]">
             <ul className="space-y-3">
-              {detailed.map(({ product, qty }) => (
-                <li
-                  key={product.id}
-                  className="flex gap-3 rounded-2xl border border-border bg-card p-3"
-                >
-                  <div className="w-20 shrink-0">
-                    <ProductThumb product={product} size="sm" />
-                  </div>
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-sm font-semibold">{product.name}</div>
-                        <div className="truncate text-xs text-muted-foreground">
-                          {product.description}
+              {detailed.map(({ product, qty }) => {
+                const step = getQuantityStep(product);
+                return (
+                  <li
+                    key={product.id}
+                    className="flex gap-3 rounded-2xl border border-border bg-card p-3"
+                  >
+                    <div className="w-20 shrink-0">
+                      <ProductThumb product={product} size="sm" />
+                    </div>
+                    <div className="flex min-w-0 flex-1 flex-col">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-semibold">{product.name}</div>
+                          <div className="truncate text-xs text-muted-foreground">
+                            {product.description}
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => remove(product.id)}
+                          className="shrink-0 rounded-full p-1.5 text-muted-foreground hover:bg-surface hover:text-destructive"
+                          aria-label="Remover"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                      <div className="mt-auto flex items-center justify-between pt-2">
+                        <div className="flex items-center gap-1 rounded-full bg-surface p-1">
+                          <button
+                            onClick={() => setQty(product.id, qty - step)}
+                            className="grid h-7 w-7 place-items-center rounded-full bg-card shadow-[var(--shadow-soft)]"
+                            aria-label="Diminuir"
+                          >
+                            <Minus className="h-3.5 w-3.5" />
+                          </button>
+                          <span className="w-16 text-center text-sm font-semibold">
+                            {formatSaleQuantity(product, qty)}
+                          </span>
+                          <button
+                            onClick={() => setQty(product.id, qty + step)}
+                            disabled={qty + step > product.stock}
+                            className="grid h-7 w-7 place-items-center rounded-full bg-primary text-primary-foreground"
+                            aria-label="Aumentar"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                        <div className="text-sm font-bold">
+                          {formatBRL(getQuantityTotal(product, qty))}
                         </div>
                       </div>
-                      <button
-                        onClick={() => remove(product.id)}
-                        className="shrink-0 rounded-full p-1.5 text-muted-foreground hover:bg-surface hover:text-destructive"
-                        aria-label="Remover"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
                     </div>
-                    <div className="mt-auto flex items-center justify-between pt-2">
-                      <div className="flex items-center gap-1 rounded-full bg-surface p-1">
-                        <button
-                          onClick={() => setQty(product.id, qty - 1)}
-                          className="grid h-7 w-7 place-items-center rounded-full bg-card shadow-[var(--shadow-soft)]"
-                          aria-label="Diminuir"
-                        >
-                          <Minus className="h-3.5 w-3.5" />
-                        </button>
-                        <span className="w-6 text-center text-sm font-semibold">{qty}</span>
-                        <button
-                          onClick={() => setQty(product.id, qty + 1)}
-                          disabled={qty >= product.stock}
-                          className="grid h-7 w-7 place-items-center rounded-full bg-primary text-primary-foreground"
-                          aria-label="Aumentar"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                      <div className="text-sm font-bold">{formatBRL(product.price * qty)}</div>
-                    </div>
-                  </div>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
 
             <aside className="space-y-4">
@@ -213,9 +300,23 @@ function CartPage() {
                   </p>
                 )}
                 {applied && (
-                  <p className="mt-2 text-[11px] font-semibold text-primary">
-                    Cupom {applied} aplicado.
-                  </p>
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold text-primary">
+                      Cupom {applied} aplicado.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCoupon("");
+                        setCouponPreview(null);
+                        setApplied(null);
+                        setCouponError("");
+                      }}
+                      className="text-xs font-semibold text-muted-foreground underline underline-offset-2 hover:text-destructive"
+                    >
+                      Remover cupom
+                    </button>
+                  </div>
                 )}
               </div>
 

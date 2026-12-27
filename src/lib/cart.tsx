@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { listProductsFn } from "./api/products.functions";
-import type { Product } from "./products";
+import { getQuantityStep, getQuantityTotal, type Product } from "./products";
 
 type CartItem = { id: string; qty: number };
 type CartCtx = {
@@ -20,6 +20,7 @@ type CartCtx = {
   add: (id: string, qty?: number) => void;
   remove: (id: string) => void;
   setQty: (id: string, qty: number) => void;
+  replaceWith: (items: CartItem[]) => void;
   clear: () => void;
   count: number;
   subtotal: number;
@@ -28,6 +29,11 @@ type CartCtx = {
 
 const Ctx = createContext<CartCtx | null>(null);
 const KEY = "mercado_cart_v1";
+
+function clampCartQuantity(product: Product, quantity: number): number {
+  const step = getQuantityStep(product);
+  return Math.floor(Math.min(quantity, product.stock) / step) * step;
+}
 
 export function CartProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<CartItem[]>([]);
@@ -42,9 +48,9 @@ export function CartProvider({ children }: { children: ReactNode }) {
       setItems((current) =>
         current.flatMap((item) => {
           const product = catalog.find((candidate) => candidate.id === item.id);
-          return product && product.stock > 0
-            ? [{ ...item, qty: Math.min(item.qty, product.stock) }]
-            : [];
+          if (!product) return [];
+          const qty = clampCartQuantity(product, item.qty);
+          return qty > 0 ? [{ ...item, qty }] : [];
         }),
       );
       setCatalogError(null);
@@ -83,9 +89,9 @@ export function CartProvider({ children }: { children: ReactNode }) {
                     return [];
                   }
                   const product = availableProducts.get(item.id);
-                  return product && product.stock > 0
-                    ? [{ id: product.id, qty: Math.min(item.qty, product.stock) }]
-                    : [];
+                  if (!product) return [];
+                  const qty = clampCartQuantity(product, item.qty);
+                  return qty > 0 ? [{ id: product.id, qty }] : [];
                 }),
               );
             }
@@ -119,8 +125,14 @@ export function CartProvider({ children }: { children: ReactNode }) {
       const product = products.find((candidate) => candidate.id === item.id);
       return product ? [{ ...item, product }] : [];
     });
-    const subtotal = detailed.reduce((s, i) => s + i.product.price * i.qty, 0);
-    const count = items.reduce((s, i) => s + i.qty, 0);
+    const subtotal = detailed.reduce(
+      (sum, item) => sum + getQuantityTotal(item.product, item.qty),
+      0,
+    );
+    const count = detailed.reduce(
+      (sum, item) => sum + (item.product.soldByWeight ? 1 : item.qty),
+      0,
+    );
     return {
       items,
       products,
@@ -130,28 +142,45 @@ export function CartProvider({ children }: { children: ReactNode }) {
       detailed,
       subtotal,
       count,
-      add: (id, qty = 1) =>
+      add: (id, qty) =>
         setItems((current) => {
           const product = products.find((candidate) => candidate.id === id);
-          if (!product || product.stock <= 0) return current;
+          if (!product) return current;
+          const step = getQuantityStep(product);
+          if (product.stock < step) return current;
+          const amount = qty ?? step;
           const ex = current.find((item) => item.id === id);
           if (ex) {
             return current.map((item) =>
-              item.id === id ? { ...item, qty: Math.min(product.stock, item.qty + qty) } : item,
+              item.id === id
+                ? { ...item, qty: clampCartQuantity(product, item.qty + amount) }
+                : item,
             );
           }
-          return [...current, { id, qty: Math.min(product.stock, qty) }];
+          const quantity = Math.ceil(amount / step) * step;
+          return [...current, { id, qty: clampCartQuantity(product, quantity) }];
         }),
       remove: (id) => setItems((cur) => cur.filter((i) => i.id !== id)),
       setQty: (id, qty) =>
         setItems((current) =>
           qty <= 0
             ? current.filter((item) => item.id !== id)
-            : current.map((item) => {
-                if (item.id !== id) return item;
+            : current.flatMap((item) => {
+                if (item.id !== id) return [item];
                 const product = products.find((candidate) => candidate.id === id);
-                return product ? { ...item, qty: Math.min(product.stock, qty) } : item;
+                if (!product) return [item];
+                const clamped = clampCartQuantity(product, qty);
+                return clamped > 0 ? [{ ...item, qty: clamped }] : [];
               }),
+        ),
+      replaceWith: (repeatedItems) =>
+        setItems(
+          repeatedItems.flatMap((item) => {
+            const product = products.find((candidate) => candidate.id === item.id);
+            if (!product) return [];
+            const qty = clampCartQuantity(product, item.qty);
+            return qty > 0 ? [{ id: item.id, qty }] : [];
+          }),
         ),
       clear: () => setItems([]),
     };

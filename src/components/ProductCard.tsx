@@ -1,12 +1,19 @@
 import { Link } from "@tanstack/react-router";
 import { Minus, Plus } from "lucide-react";
 import { useCart } from "@/lib/cart";
-import { formatBRL, type Product } from "@/lib/products";
+import {
+  formatBRL,
+  formatSaleQuantity,
+  getQuantityStep,
+  isUnitBasedProduct,
+  type Product,
+} from "@/lib/products";
 import { ProductThumb } from "./ProductThumb";
 
 export function ProductCard({ product }: { product: Product }) {
   const { items, add, setQty } = useCart();
   const qty = items.find((i) => i.id === product.id)?.qty ?? 0;
+  const step = getQuantityStep(product);
 
   return (
     <div className="group flex flex-col rounded-xl border border-border bg-card p-2.5 transition-shadow hover:shadow-[var(--shadow-pop)] sm:p-3">
@@ -49,38 +56,55 @@ export function ProductCard({ product }: { product: Product }) {
         </div>
         <span className="shrink-0 text-[11px] text-foreground/75">/{product.unit}</span>
       </div>
+      {product.soldByWeight && (
+        <p className="mt-1 text-[10px] text-muted-foreground">Valor estimado até a pesagem</p>
+      )}
 
       <div className="mt-2.5">
-        {product.stock <= 0 ? (
+        {product.stock < step ? (
           <div className="flex h-10 w-full items-center justify-center rounded-lg bg-surface text-sm font-semibold text-muted-foreground">
-            Indisponível
+            Esgotado
           </div>
-        ) : qty === 0 ? (
-          <button
-            onClick={() => add(product.id)}
-            className="flex h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-primary text-sm font-semibold text-primary-foreground transition-all hover:opacity-90 active:scale-[0.98]"
-          >
-            <Plus className="h-4 w-4" /> Adicionar
-          </button>
         ) : (
-          <div className="flex h-10 w-full items-center justify-between rounded-lg bg-primary-soft px-1 text-primary">
-            <button
-              onClick={() => setQty(product.id, qty - 1)}
-              className="grid h-8 w-8 place-items-center rounded-full bg-card text-foreground shadow-[var(--shadow-soft)] transition active:scale-95"
-              aria-label="Diminuir"
-            >
-              <Minus className="h-4 w-4" />
-            </button>
-            <span className="text-sm font-semibold text-accent-foreground">{qty}</span>
-            <button
-              onClick={() => setQty(product.id, Math.min(product.stock, qty + 1))}
-              disabled={qty >= product.stock}
-              className="grid h-8 w-8 place-items-center rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-soft)] transition active:scale-95"
-              aria-label="Aumentar"
-            >
-              <Plus className="h-4 w-4" />
-            </button>
-          </div>
+          <>
+            {isUnitBasedProduct(product) &&
+              product.stock < product.lowStockThreshold &&
+              product.lowStockThreshold > 0 && (
+                <p className="mb-2 rounded-lg bg-amber-50 px-2 py-1.5 text-center text-xs font-semibold text-amber-800">
+                  Aproveite, restam só {product.stock} unidades!
+                </p>
+              )}
+            {qty === 0 ? (
+              <button
+                onClick={() => add(product.id)}
+                className="flex h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-primary text-sm font-semibold text-primary-foreground transition-all hover:opacity-90 active:scale-[0.98]"
+              >
+                <Plus className="h-4 w-4" />{" "}
+                {product.soldByWeight ? "Adicionar 100 g" : "Adicionar"}
+              </button>
+            ) : (
+              <div className="flex h-10 w-full items-center justify-between rounded-lg bg-primary-soft px-1 text-primary">
+                <button
+                  onClick={() => setQty(product.id, qty - step)}
+                  className="grid h-8 w-8 place-items-center rounded-full bg-card text-foreground shadow-[var(--shadow-soft)] transition active:scale-95"
+                  aria-label="Diminuir"
+                >
+                  <Minus className="h-4 w-4" />
+                </button>
+                <span className="text-sm font-semibold text-accent-foreground">
+                  {formatSaleQuantity(product, qty)}
+                </span>
+                <button
+                  onClick={() => setQty(product.id, Math.min(product.stock, qty + step))}
+                  disabled={qty + step > product.stock}
+                  className="grid h-8 w-8 place-items-center rounded-full bg-primary text-primary-foreground shadow-[var(--shadow-soft)] transition active:scale-95"
+                  aria-label="Aumentar"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

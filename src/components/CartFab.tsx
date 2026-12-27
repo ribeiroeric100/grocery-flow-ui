@@ -2,7 +2,7 @@ import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { Minus, Plus, ShoppingBag } from "lucide-react";
 import { useState } from "react";
 import { useCart } from "@/lib/cart";
-import { formatBRL } from "@/lib/products";
+import { formatBRL, formatSaleQuantity, getQuantityStep, getQuantityTotal } from "@/lib/products";
 import {
   Dialog,
   DialogContent,
@@ -60,41 +60,46 @@ export function CartFab() {
         ) : (
           <>
             <ul className="min-h-0 flex-1 divide-y divide-border overflow-y-auto px-5">
-              {detailed.map(({ product, qty }) => (
-                <li key={product.id} className="flex items-center justify-between gap-3 py-3">
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm font-semibold">{product.name}</p>
-                    <p className="text-xs text-muted-foreground">
-                      {formatBRL(product.price)} / {product.unit}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <div className="flex items-center gap-1 rounded-full bg-surface p-1">
-                      <button
-                        type="button"
-                        onClick={() => setQty(product.id, qty - 1)}
-                        className="grid h-8 w-8 place-items-center rounded-full bg-card"
-                        aria-label={`Diminuir ${product.name}`}
-                      >
-                        <Minus className="h-3.5 w-3.5" />
-                      </button>
-                      <span className="w-5 text-center text-sm font-semibold">{qty}</span>
-                      <button
-                        type="button"
-                        onClick={() => setQty(product.id, qty + 1)}
-                        disabled={qty >= product.stock}
-                        className="grid h-8 w-8 place-items-center rounded-full bg-primary text-primary-foreground disabled:opacity-50"
-                        aria-label={`Aumentar ${product.name}`}
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
+              {detailed.map(({ product, qty }) => {
+                const step = getQuantityStep(product);
+                return (
+                  <li key={product.id} className="flex items-center justify-between gap-3 py-3">
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold">{product.name}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {formatBRL(product.price)} / {product.unit}
+                      </p>
                     </div>
-                    <span className="w-20 text-right text-sm font-bold">
-                      {formatBRL(product.price * qty)}
-                    </span>
-                  </div>
-                </li>
-              ))}
+                    <div className="flex shrink-0 items-center gap-2">
+                      <div className="flex items-center gap-1 rounded-full bg-surface p-1">
+                        <button
+                          type="button"
+                          onClick={() => setQty(product.id, qty - step)}
+                          className="grid h-8 w-8 place-items-center rounded-full bg-card"
+                          aria-label={`Diminuir ${product.name}`}
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <span className="w-16 text-center text-sm font-semibold">
+                          {formatSaleQuantity(product, qty)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setQty(product.id, qty + step)}
+                          disabled={qty + step > product.stock}
+                          className="grid h-8 w-8 place-items-center rounded-full bg-primary text-primary-foreground disabled:opacity-50"
+                          aria-label={`Aumentar ${product.name}`}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <span className="w-20 text-right text-sm font-bold">
+                        {formatBRL(getQuantityTotal(product, qty))}
+                      </span>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
 
             {detailed.length > 0 && (

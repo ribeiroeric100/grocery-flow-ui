@@ -11,7 +11,7 @@ import {
 import { useEffect, useState } from "react";
 import { useCart } from "@/lib/cart";
 import { formatBRL } from "@/lib/products";
-import type { PersistedOrder } from "@/lib/order-types";
+import { substitutionPreferenceLabels, type PersistedOrder } from "@/lib/order-types";
 import { Header } from "@/components/Header";
 import { getStoreSettingsFn } from "@/lib/api/store-management.functions";
 import { buildOrderWhatsAppMessage, buildOrderWhatsAppUrl } from "@/lib/order-message";
@@ -41,7 +41,16 @@ function ConfirmedPage() {
         navigate({ to: "/" });
         return;
       }
-      setOrder(JSON.parse(raw) as PersistedOrder);
+      const savedOrder = JSON.parse(raw) as PersistedOrder;
+      setOrder(savedOrder);
+      try {
+        localStorage.setItem(
+          "verdemar_last_order_items",
+          JSON.stringify(savedOrder.items.map((item) => ({ id: item.productId, qty: item.qty }))),
+        );
+      } catch (error) {
+        console.error("Não foi possível salvar o último pedido neste dispositivo.", error);
+      }
       clear();
     } catch {
       navigate({ to: "/" });
@@ -161,6 +170,10 @@ function ConfirmedPage() {
                   {order.form.complemento ? ` · ${order.form.complemento}` : ""}
                 </p>
               )}
+              <p className="mt-2 text-sm text-muted-foreground">
+                Se faltar um item:{" "}
+                {substitutionPreferenceLabels[order.substitutionPreference ?? "contact"]}
+              </p>
             </InfoCard>
             <InfoCard icon={<CreditCard className="h-4 w-4" />} title="Pagamento">
               <p>{paymentLabel[order.payment]}</p>

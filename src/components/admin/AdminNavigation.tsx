@@ -47,7 +47,7 @@ export function AdminMobileNavigation({ active }: { active: AdminSection }) {
   return (
     <nav
       aria-label="Navegação do painel"
-      className="print:hidden mb-6 flex gap-1 overflow-x-auto rounded-xl bg-primary p-1.5 text-primary-foreground lg:hidden"
+      className="print:hidden mb-6 flex flex-wrap gap-1 rounded-xl bg-primary p-1.5 text-primary-foreground lg:hidden"
     >
       {links.map((link) => (
         <Link
@@ -55,7 +55,7 @@ export function AdminMobileNavigation({ active }: { active: AdminSection }) {
           to="/painel"
           search={{ view: link.view }}
           aria-current={active === link.view ? "page" : undefined}
-          className={`shrink-0 rounded-lg px-3 py-2 text-xs ${
+          className={`block min-w-[calc(50%-0.25rem)] flex-1 rounded-lg px-2 py-3 text-center text-xs ${
             active === link.view ? "bg-white/15 font-bold text-white" : "text-white/75"
           }`}
         >

@@ -18,7 +18,7 @@ export const getAdminSessionFn = createServerFn({ method: "GET" }).handler(() =>
 export const loginAdminFn = createServerFn({ method: "POST" })
   .validator(z.object({ pin: pinSchema }))
   .handler(async ({ data }) => {
-    const result = authenticateAdminPin(data.pin, getRequestIP() ?? "unknown");
+    const result = await authenticateAdminPin(data.pin, getRequestIP() ?? "unknown");
     if (!result.ok) return result;
     await startAdminSession();
     return { ok: true as const };

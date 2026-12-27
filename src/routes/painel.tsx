@@ -14,6 +14,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ImagePlus,
+  MessageCircle,
   Pencil,
   Plus,
   Printer,
@@ -48,13 +49,27 @@ import {
 } from "@/components/admin/AdminStorePages";
 import {
   deleteProductFn,
+  importProductsFn,
   listManagedProductsFn,
   saveProductFn,
 } from "@/lib/api/products.functions";
 import { useCart } from "@/lib/cart";
-import { categories, formatBRL, type Product } from "@/lib/products";
+import {
+  categories,
+  formatBRL,
+  formatQuantity,
+  formatWeightInKg,
+  isUnitBasedProduct,
+  type Product,
+} from "@/lib/products";
 import type { DashboardCategory, DashboardPeriod, DashboardReport } from "@/lib/dashboard.server";
-import type { ManagedOrder, OrderStatus } from "@/lib/order-types";
+import { buildCustomerWhatsAppUrl } from "@/lib/order-message";
+import { formatBrazilianPhone } from "@/lib/order-validation";
+import {
+  substitutionPreferenceLabels,
+  type ManagedOrder,
+  type OrderStatus,
+} from "@/lib/order-types";
 
 export const Route = createFileRoute("/painel")({
   validateSearch: z.object({
@@ -85,7 +100,9 @@ type ProductDraft = {
   category: string;
   unit: string;
   stock: string;
-  imageDataUrl: string | null;
+  lowStockThreshold: string;
+  soldByWeight: boolean;
+  imageUrl: string | null;
   active: boolean;
 };
 
@@ -97,14 +114,23 @@ const emptyDraft: ProductDraft = {
   category: categories[0].id,
   unit: "un",
   stock: "0",
-  imageDataUrl: null,
+  lowStockThreshold: "10",
+  soldByWeight: false,
+  imageUrl: null,
   active: true,
 };
 
-const maximumImageSize = 1_048_576;
-const allowedImageTypes = ["image/jpeg", "image/png", "image/webp"];
 const inputClass =
   "h-11 w-full rounded-xl border border-border bg-surface px-3.5 text-sm outline-none focus:border-primary focus:bg-card focus:ring-4 focus:ring-primary-soft";
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 32_768) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 32_768));
+  }
+  return btoa(binary);
+}
 
 function draftFromProduct(product: Product): ProductDraft {
   return {
@@ -114,8 +140,12 @@ function draftFromProduct(product: Product): ProductDraft {
     promoPrice: product.oldPrice ? product.price.toFixed(2) : "",
     category: product.category,
     unit: product.unit,
-    stock: String(product.stock),
-    imageDataUrl: product.imageUrl ?? null,
+    stock: product.soldByWeight
+      ? String(Number((product.stock / 1000).toFixed(3)))
+      : String(product.stock),
+    lowStockThreshold: String(product.lowStockThreshold),
+    soldByWeight: product.soldByWeight,
+    imageUrl: product.imageUrl ?? null,
     active: product.active,
   };
 }
@@ -137,19 +167,29 @@ function ProductManagementContent() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
   const [pageError, setPageError] = useState("");
   const [formError, setFormError] = useState("");
   const [notice, setNotice] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("all");
+  const [lowStockOnly, setLowStockOnly] = useState(false);
   const [showCategoryFilter, setShowCategoryFilter] = useState(false);
   const [updatingProductId, setUpdatingProductId] = useState<string | null>(null);
   const [isFormVisible, setIsFormVisible] = useState(false);
+  const importInputRef = useRef<HTMLInputElement>(null);
   const filteredProducts = products.filter((product) => {
     const matchesText = product.name
       .toLocaleLowerCase("pt-BR")
       .includes(searchTerm.toLocaleLowerCase("pt-BR"));
-    return matchesText && (categoryFilter === "all" || product.category === categoryFilter);
+    return (
+      matchesText &&
+      (categoryFilter === "all" || product.category === categoryFilter) &&
+      (!lowStockOnly ||
+        (isUnitBasedProduct(product) &&
+          product.stock > 0 &&
+          product.stock < product.lowStockThreshold))
+    );
   });
 
   const refreshManagedProducts = useCallback(async () => {
@@ -184,31 +224,26 @@ function ProductManagementContent() {
     setNotice("");
   };
 
-  const uploadImage = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    if (!allowedImageTypes.includes(file.type) || file.size > maximumImageSize) {
-      setFormError("Envie uma imagem JPG, PNG ou WEBP de até 1 MB.");
-      event.target.value = "";
-      return;
-    }
-    const reader = new FileReader();
-    reader.onerror = () => setFormError("Não foi possível ler a imagem. Tente outro arquivo.");
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        updateDraft("imageDataUrl", reader.result);
-      } else {
-        setFormError("Não foi possível ler a imagem. Tente outro arquivo.");
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const stock = Number(draft.stock);
-    if (!Number.isSafeInteger(stock) || stock < 0) {
-      setFormError("Informe um estoque inteiro igual ou maior que zero.");
+    const stockAmount = Number(draft.stock.replace(",", "."));
+    const stock = Math.round(stockAmount * (draft.soldByWeight ? 1000 : 1));
+    const lowStockThreshold = Number(draft.lowStockThreshold);
+    if (
+      !Number.isSafeInteger(stock) ||
+      stock < 0 ||
+      (draft.soldByWeight && stock % 100 !== 0) ||
+      Math.abs(stockAmount * (draft.soldByWeight ? 1000 : 1) - stock) > 1e-8
+    ) {
+      setFormError(
+        draft.soldByWeight
+          ? "Informe o estoque em kg, com incrementos de 0,1 kg."
+          : "Informe um estoque inteiro igual ou maior que zero.",
+      );
+      return;
+    }
+    if (!Number.isSafeInteger(lowStockThreshold) || lowStockThreshold < 0) {
+      setFormError("Informe um limite de estoque baixo inteiro igual ou maior que zero.");
       return;
     }
 
@@ -222,16 +257,19 @@ function ProductManagementContent() {
             ...(editingId ? { id: editingId } : {}),
             ...draft,
             stock,
+            lowStockThreshold,
           },
         },
       });
       if (!result.ok) {
         setFormError(
           result.errorCode === "invalid_image"
-            ? "A imagem precisa ser JPG, PNG ou WEBP válida e ter até 1 MB."
+            ? "Informe uma URL HTTPS válida para a imagem."
             : result.errorCode === "invalid_price"
               ? "Confira o preço e o preço promocional."
-              : "Esse produto não existe mais. Atualize a lista e tente novamente.",
+              : result.errorCode === "invalid_stock"
+                ? "Confira o estoque e o limite de estoque baixo."
+                : "Esse produto não existe mais. Atualize a lista e tente novamente.",
         );
         return;
       }
@@ -281,6 +319,44 @@ function ProductManagementContent() {
     }
   };
 
+  const importSpreadsheet = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const extension = file.name.toLocaleLowerCase("pt-BR").split(".").pop();
+    if (file.size > 1_048_576 || (extension !== "csv" && extension !== "xlsx")) {
+      setPageError("Selecione um arquivo CSV ou XLSX de até 1 MB.");
+      return;
+    }
+
+    setIsImporting(true);
+    setPageError("");
+    setNotice("");
+    try {
+      const format = extension === "xlsx" ? "xlsx" : "csv";
+      const content =
+        format === "xlsx" ? arrayBufferToBase64(await file.arrayBuffer()) : await file.text();
+      const result = await importProductsFn({ data: { format, content } });
+      if (!result.ok) {
+        setPageError(
+          result.errorCode === "duplicate_product"
+            ? "A planilha contém produtos duplicados ou já cadastrados. Nenhum produto foi importado."
+            : result.errorCode === "invalid_image"
+              ? "A planilha contém uma imagem inválida. Use links HTTPS ou data URLs válidas; nenhum produto foi importado."
+              : "A planilha é inválida. Confira os cabeçalhos, categorias e valores; nenhum produto foi importado.",
+        );
+        return;
+      }
+      setNotice(`${result.importedCount} produto(s) importado(s).`);
+      await Promise.all([refreshProducts(), refreshManagedProducts()]);
+    } catch (error) {
+      console.error("Não foi possível importar os produtos da planilha.", error);
+      setPageError("Não foi possível importar a planilha. Tente novamente.");
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
   const toggleProduct = async (product: Product) => {
     setPageError("");
     setNotice("");
@@ -293,6 +369,7 @@ function ProductManagementContent() {
             ...draftFromProduct(product),
             active: !product.active,
             stock: product.stock,
+            lowStockThreshold: product.lowStockThreshold,
           },
         },
       });
@@ -321,13 +398,31 @@ function ProductManagementContent() {
               <h1 className="mt-1 text-3xl font-bold tracking-tight sm:text-4xl">Produtos</h1>
               <p className="mt-2 text-sm text-muted-foreground">Gerencie o catálogo da loja.</p>
             </div>
-            <button
-              type="button"
-              onClick={() => setIsFormVisible(true)}
-              className="inline-flex h-11 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground hover:brightness-110"
-            >
-              <Plus className="h-4 w-4" /> Adicionar produto
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => importInputRef.current?.click()}
+                disabled={isImporting}
+                className="inline-flex h-11 items-center gap-2 rounded-lg border border-border bg-card px-4 text-sm font-semibold hover:bg-surface disabled:opacity-60"
+              >
+                {isImporting ? "Importando..." : "Importar planilha"}
+              </button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                onChange={(event) => void importSpreadsheet(event)}
+                className="hidden"
+                aria-label="Selecionar planilha CSV ou XLSX"
+              />
+              <button
+                type="button"
+                onClick={() => setIsFormVisible(true)}
+                className="inline-flex h-11 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground hover:brightness-110"
+              >
+                <Plus className="h-4 w-4" /> Adicionar produto
+              </button>
+            </div>
           </header>
 
           <AdminMobileNavigation active="products" />
@@ -392,11 +487,12 @@ function ProductManagementContent() {
                 </label>
 
                 <TextField
-                  label="Unidade ou quilo"
+                  label="Unidade"
                   value={draft.unit}
                   onChange={(value) => updateDraft("unit", value)}
-                  placeholder="un, kg, maço"
+                  placeholder="un, maço"
                   required
+                  disabled={draft.soldByWeight}
                 />
                 <TextField
                   label="Preço (R$)"
@@ -414,14 +510,37 @@ function ProductManagementContent() {
                   placeholder="Opcional"
                 />
                 <TextField
-                  label="Estoque"
+                  label={draft.soldByWeight ? "Estoque (kg)" : "Estoque"}
                   type="number"
                   value={draft.stock}
                   onChange={(value) => updateDraft("stock", value)}
                   min="0"
-                  step="1"
+                  step={draft.soldByWeight ? "0.1" : "1"}
                   required
                 />
+                <TextField
+                  label="Avisar abaixo de (unidades)"
+                  type="number"
+                  value={draft.lowStockThreshold}
+                  onChange={(value) => updateDraft("lowStockThreshold", value)}
+                  min="0"
+                  step="1"
+                  required
+                  disabled={draft.soldByWeight}
+                />
+                <label className="flex min-h-11 items-center gap-2 text-sm sm:col-span-2 lg:col-span-4">
+                  <input
+                    type="checkbox"
+                    checked={draft.soldByWeight}
+                    onChange={(event) => {
+                      const weighted = event.target.checked;
+                      updateDraft("soldByWeight", weighted);
+                      updateDraft("unit", weighted ? "kg" : "un");
+                    }}
+                    className="h-4 w-4 accent-primary"
+                  />
+                  Vender por peso (preço por kg; cliente escolhe em incrementos de 100 g)
+                </label>
 
                 <label className="block sm:col-span-2 lg:col-span-4">
                   <span className="mb-1 block text-xs font-semibold text-muted-foreground">
@@ -438,12 +557,12 @@ function ProductManagementContent() {
 
                 <div className="sm:col-span-2 lg:col-span-4">
                   <span className="mb-1 block text-xs font-semibold text-muted-foreground">
-                    Foto do produto (JPG, PNG ou WEBP, até 1 MB)
+                    Imagem do produto (link HTTPS)
                   </span>
                   <div className="flex min-h-28 flex-wrap items-center gap-4 rounded-lg border border-dashed border-input bg-background p-4">
-                    {draft.imageDataUrl ? (
+                    {draft.imageUrl ? (
                       <img
-                        src={draft.imageDataUrl}
+                        src={draft.imageUrl}
                         alt="Prévia do produto"
                         className="h-20 w-20 rounded-xl border border-border object-cover"
                       />
@@ -453,18 +572,21 @@ function ProductManagementContent() {
                       </div>
                     )}
                     <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      onChange={uploadImage}
-                      className="max-w-full text-sm file:mr-3 file:rounded-lg file:border-0 file:bg-primary-soft file:px-3 file:py-2 file:text-xs file:font-semibold file:text-accent-foreground"
+                      type="url"
+                      value={draft.imageUrl?.startsWith("data:") ? "" : (draft.imageUrl ?? "")}
+                      onChange={(event) => updateDraft("imageUrl", event.target.value || null)}
+                      placeholder="https://exemplo.com/imagem.jpg"
+                      aria-label="URL da imagem do produto"
+                      autoComplete="off"
+                      className={`${inputClass} min-w-0 flex-1`}
                     />
-                    {draft.imageDataUrl && (
+                    {draft.imageUrl && (
                       <button
                         type="button"
-                        onClick={() => updateDraft("imageDataUrl", null)}
+                        onClick={() => updateDraft("imageUrl", null)}
                         className="rounded-lg px-3 py-2 text-sm text-muted-foreground hover:bg-surface"
                       >
-                        Remover foto
+                        Remover imagem
                       </button>
                     )}
                   </div>
@@ -502,9 +624,16 @@ function ProductManagementContent() {
           )}
 
           <section>
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <p className="mb-3 text-xs text-muted-foreground">
+              Importe arquivos CSV ou XLSX com as colunas: nome, descricao, preco, categoria,
+              unidade, estoque e, opcionalmente, limite_estoque_baixo e imagem_url. Imagens aceitam
+              links HTTPS ou data URLs. A coluna index opcional é ignorada. Até 500 produtos;
+              categorias: frutas, verduras, carnes, padaria, laticinios, bebidas, mercearia ou
+              limpeza.
+            </p>
+            <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <h2 className="text-xl font-semibold">Lista de produtos</h2>
-              <div className="relative min-w-[220px] flex-1 sm:max-w-sm">
+              <div className="relative w-full min-w-0 flex-1 sm:max-w-sm">
                 <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                 <input
                   value={searchTerm}
@@ -517,10 +646,19 @@ function ProductManagementContent() {
               <button
                 type="button"
                 onClick={() => setShowCategoryFilter((visible) => !visible)}
-                className="h-11 rounded-lg border border-border bg-card px-4 text-sm font-semibold hover:bg-surface"
+                className="h-11 w-full rounded-lg border border-border bg-card px-4 text-sm font-semibold hover:bg-surface sm:w-auto"
               >
                 Categorias
               </button>
+              <label className="flex min-h-11 items-center gap-2 rounded-lg border border-border bg-card px-3 text-sm font-medium">
+                <input
+                  type="checkbox"
+                  checked={lowStockOnly}
+                  onChange={(event) => setLowStockOnly(event.target.checked)}
+                  className="h-4 w-4 accent-primary"
+                />
+                Estoque baixo
+              </label>
             </div>
             {showCategoryFilter && (
               <label className="mb-4 block max-w-xs">
@@ -554,87 +692,172 @@ function ProductManagementContent() {
                 Nenhum produto corresponde à busca.
               </p>
             ) : (
-              <div className="overflow-x-auto rounded-xl border border-border bg-card">
-                <table className="w-full min-w-[850px] border-collapse text-left text-sm">
-                  <thead className="bg-surface text-xs uppercase tracking-wide text-muted-foreground">
-                    <tr>
-                      <th className="px-4 py-3 font-semibold">Produto</th>
-                      <th className="px-4 py-3 font-semibold">Categoria</th>
-                      <th className="px-4 py-3 font-semibold">Preço</th>
-                      <th className="px-4 py-3 font-semibold">Promoção</th>
-                      <th className="px-4 py-3 font-semibold">Estoque</th>
-                      <th className="px-4 py-3 font-semibold">Disponível</th>
-                      <th className="px-4 py-3 font-semibold">Ações</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {filteredProducts.map((product) => (
-                      <tr key={product.id} className="align-middle">
-                        <td className="px-4 py-3">
-                          <div className="flex min-w-48 items-center gap-3">
-                            {product.imageUrl ? (
-                              <img
-                                src={product.imageUrl}
-                                alt=""
-                                className="h-11 w-11 rounded-lg object-cover"
-                              />
-                            ) : (
-                              <div className="grid h-11 w-11 place-items-center rounded-lg bg-surface text-muted-foreground">
-                                <ImagePlus className="h-4 w-4" />
-                              </div>
-                            )}
-                            <span className="font-semibold">{product.name}</span>
+              <>
+                <div className="space-y-3 md:hidden">
+                  {filteredProducts.map((product) => (
+                    <article
+                      key={product.id}
+                      className="rounded-xl border border-border bg-card p-4"
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        {product.imageUrl ? (
+                          <img
+                            src={product.imageUrl}
+                            alt=""
+                            className="h-14 w-14 shrink-0 rounded-lg object-cover"
+                          />
+                        ) : (
+                          <div className="grid h-14 w-14 shrink-0 place-items-center rounded-lg bg-surface text-muted-foreground">
+                            <ImagePlus className="h-5 w-5" />
                           </div>
-                        </td>
-                        <td className="px-4 py-3">
-                          {categories.find((category) => category.id === product.category)?.name ??
-                            product.category}
-                        </td>
-                        <td className="px-4 py-3">
-                          {formatBRL(product.oldPrice ?? product.price)}
-                        </td>
-                        <td className="px-4 py-3">
-                          {product.oldPrice ? formatBRL(product.price) : "—"}
-                        </td>
-                        <td className="px-4 py-3">
-                          {product.stock} {product.unit}
-                        </td>
-                        <td className="px-4 py-3">
-                          <label className="inline-flex items-center gap-2">
-                            <input
-                              type="checkbox"
-                              checked={product.active}
-                              disabled={updatingProductId === product.id}
-                              onChange={() => void toggleProduct(product)}
-                              aria-label={`Disponibilidade de ${product.name}`}
-                              className="h-4 w-4 accent-primary"
-                            />
-                            <span className="text-xs">{product.active ? "Sim" : "Não"}</span>
-                          </label>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex gap-2">
-                            <button
-                              type="button"
-                              onClick={() => editProduct(product)}
-                              className="rounded-md border border-primary px-3 py-1.5 text-xs font-semibold text-primary hover:bg-primary hover:text-primary-foreground"
-                            >
-                              Editar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void removeProduct(product)}
-                              className="rounded-md border border-destructive px-3 py-1.5 text-xs font-semibold text-destructive hover:bg-destructive hover:text-destructive-foreground"
-                            >
-                              Excluir
-                            </button>
-                          </div>
-                        </td>
+                        )}
+                        <div className="min-w-0">
+                          <h3 className="truncate font-semibold">{product.name}</h3>
+                          <p className="truncate text-xs text-muted-foreground">
+                            {categories.find((category) => category.id === product.category)
+                              ?.name ?? product.category}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="mt-3 grid grid-cols-2 gap-2 text-sm">
+                        <p>
+                          Preço: <strong>{formatBRL(product.oldPrice ?? product.price)}</strong>
+                        </p>
+                        <p
+                          className={
+                            isUnitBasedProduct(product) &&
+                            product.stock > 0 &&
+                            product.stock < product.lowStockThreshold
+                              ? "text-amber-700"
+                              : ""
+                          }
+                        >
+                          Estoque: <strong>{formatQuantity(product, product.stock)}</strong>
+                        </p>
+                        {product.oldPrice && (
+                          <p className="col-span-2">
+                            Promoção: <strong>{formatBRL(product.price)}</strong>
+                          </p>
+                        )}
+                      </div>
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+                        <label className="inline-flex min-h-11 items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={product.active}
+                            disabled={updatingProductId === product.id}
+                            onChange={() => void toggleProduct(product)}
+                            aria-label={`Disponibilidade de ${product.name}`}
+                            className="h-4 w-4 accent-primary"
+                          />
+                          {product.active ? "Disponível" : "Indisponível"}
+                        </label>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => editProduct(product)}
+                            className="min-h-11 rounded-md border border-primary px-3 text-xs font-semibold text-primary"
+                          >
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void removeProduct(product)}
+                            className="min-h-11 rounded-md border border-destructive px-3 text-xs font-semibold text-destructive"
+                          >
+                            Excluir
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+                <div className="hidden overflow-x-auto rounded-xl border border-border bg-card md:block">
+                  <table className="w-full min-w-[850px] border-collapse text-left text-sm">
+                    <thead className="bg-surface text-xs uppercase tracking-wide text-muted-foreground">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">Produto</th>
+                        <th className="px-4 py-3 font-semibold">Categoria</th>
+                        <th className="px-4 py-3 font-semibold">Preço</th>
+                        <th className="px-4 py-3 font-semibold">Promoção</th>
+                        <th className="px-4 py-3 font-semibold">Estoque</th>
+                        <th className="px-4 py-3 font-semibold">Disponível</th>
+                        <th className="px-4 py-3 font-semibold">Ações</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                      {filteredProducts.map((product) => (
+                        <tr key={product.id} className="align-middle">
+                          <td
+                            className={`px-4 py-3 ${
+                              product.stock > 0 && product.stock < product.lowStockThreshold
+                                ? "font-semibold text-amber-700"
+                                : ""
+                            }`}
+                          >
+                            <div className="flex min-w-48 items-center gap-3">
+                              {product.imageUrl ? (
+                                <img
+                                  src={product.imageUrl}
+                                  alt=""
+                                  className="h-11 w-11 rounded-lg object-cover"
+                                />
+                              ) : (
+                                <div className="grid h-11 w-11 place-items-center rounded-lg bg-surface text-muted-foreground">
+                                  <ImagePlus className="h-4 w-4" />
+                                </div>
+                              )}
+                              <span className="font-semibold">{product.name}</span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            {categories.find((category) => category.id === product.category)
+                              ?.name ?? product.category}
+                          </td>
+                          <td className="px-4 py-3">
+                            {formatBRL(product.oldPrice ?? product.price)}
+                          </td>
+                          <td className="px-4 py-3">
+                            {product.oldPrice ? formatBRL(product.price) : "—"}
+                          </td>
+                          <td className="px-4 py-3">{formatQuantity(product, product.stock)}</td>
+                          <td className="px-4 py-3">
+                            <label className="inline-flex items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={product.active}
+                                disabled={updatingProductId === product.id}
+                                onChange={() => void toggleProduct(product)}
+                                aria-label={`Disponibilidade de ${product.name}`}
+                                className="h-4 w-4 accent-primary"
+                              />
+                              <span className="text-xs">{product.active ? "Sim" : "Não"}</span>
+                            </label>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => editProduct(product)}
+                                className="rounded-md border border-primary px-3 py-1.5 text-xs font-semibold text-primary hover:bg-primary hover:text-primary-foreground"
+                              >
+                                Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void removeProduct(product)}
+                                className="rounded-md border border-destructive px-3 py-1.5 text-xs font-semibold text-destructive hover:bg-destructive hover:text-destructive-foreground"
+                              >
+                                Excluir
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
         </div>
@@ -961,7 +1184,8 @@ function SalesDashboardPage() {
               <p className="mt-2 font-semibold">
                 {period === "weekly" ? `Semana de ${selectedBar.dateLabel}` : selectedBar.dateLabel}
                 : {formatBRL(selectedBar.revenueCents / 100)} em{" "}
-                {selectedBar.orders.toLocaleString("pt-BR")} pedidos
+                {selectedBar.orders.toLocaleString("pt-BR")}{" "}
+                {selectedBar.orders === 1 ? "pedido" : "pedidos"}
               </p>
             )}
             <div
@@ -1409,7 +1633,13 @@ function OrderManagementPage() {
               {filteredOrders.map((order) => (
                 <article
                   key={order.number}
-                  className="break-inside-avoid rounded-xl border border-border bg-card p-4 sm:p-5"
+                  className={`break-inside-avoid rounded-xl border bg-card p-4 sm:p-5 ${
+                    order.status === "novo"
+                      ? "border-primary/50 bg-primary-soft/40 shadow-sm"
+                      : order.status === "cancelado"
+                        ? "border-border opacity-65"
+                        : "border-border"
+                  }`}
                 >
                   <header className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3">
                     <div>
@@ -1444,6 +1674,8 @@ function OrderManagementPage() {
                             value={status}
                             disabled={
                               status === "novo" ||
+                              (status === "saiu_para_entrega" &&
+                                order.deliveryMethod === "pickup") ||
                               (status === "cancelado" && order.status === "entregue")
                             }
                           >
@@ -1462,9 +1694,18 @@ function OrderManagementPage() {
                       <h2 className="text-sm font-bold">{order.form.nome}</h2>
                       <a
                         href={`tel:${order.form.telefone.replace(/[^\d+]/g, "")}`}
-                        className="mt-1 inline-block text-sm text-primary underline underline-offset-2"
+                        className="mt-1 block w-fit text-sm text-primary underline underline-offset-2"
                       >
-                        {order.form.telefone}
+                        {formatBrazilianPhone(order.form.telefone)}
+                      </a>
+                      <a
+                        href={buildCustomerWhatsAppUrl(order)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="mt-3 inline-flex min-h-11 w-fit items-center gap-2 rounded-lg border border-primary px-4 text-sm font-semibold text-primary hover:bg-primary-soft"
+                      >
+                        <MessageCircle className="h-4 w-4" />
+                        Avisar cliente
                       </a>
                       <p className="mt-2 text-sm leading-5">
                         <strong>
@@ -1479,6 +1720,12 @@ function OrderManagementPage() {
                             {order.form.complemento ? ` · ${order.form.complemento}` : ""}
                           </>
                         )}
+                      </p>
+                      <p className="mt-2 text-sm text-muted-foreground">
+                        Se faltar um item:{" "}
+                        <strong className="text-foreground">
+                          {substitutionPreferenceLabels[order.substitutionPreference ?? "contact"]}
+                        </strong>
                       </p>
                       <p className="mt-3 text-sm">
                         Pagamento: <strong>{paymentLabels[order.payment]}</strong>
@@ -1506,7 +1753,9 @@ function OrderManagementPage() {
                             className="flex justify-between gap-3"
                           >
                             <span className="min-w-0">
-                              {item.qty}x {item.name} ({item.unit})
+                              {item.soldByWeight
+                                ? `${formatWeightInKg(item.qty)} ${item.name}`
+                                : `${item.qty}x ${item.name} (${item.unit})`}
                             </span>
                             <span className="shrink-0 font-medium">
                               {formatBRL(item.lineTotalCents / 100)}
@@ -1550,6 +1799,7 @@ function TextField({
   placeholder,
   min,
   step,
+  disabled,
 }: {
   label: string;
   value: string;
@@ -1560,6 +1810,7 @@ function TextField({
   placeholder?: string;
   min?: string;
   step?: string;
+  disabled?: boolean;
 }) {
   return (
     <label className="block">
@@ -1573,6 +1824,7 @@ function TextField({
         placeholder={placeholder}
         min={min}
         step={step}
+        disabled={disabled}
         className={inputClass}
       />
     </label>

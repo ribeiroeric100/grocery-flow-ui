@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { generateVAPIDKeys, sendNotification, setVapidDetails } from "web-push";
 import type { SqlDatabase } from "./database.server";
@@ -10,8 +10,6 @@ type PushSubscriptionInput = {
   keys: { p256dh: string; auth: string };
 };
 type StoredSubscription = PushSubscriptionInput & { createdAt: string };
-
-let cachedKeys: VapidKeys | undefined;
 
 function isVapidKeys(value: unknown): value is VapidKeys {
   return (
@@ -30,17 +28,24 @@ function readVapidKeys(path: string): VapidKeys {
   return value;
 }
 
-function getVapidKeys(): VapidKeys {
-  if (cachedKeys) return cachedKeys;
-
+async function getVapidKeys(db: SqlDatabase): Promise<VapidKeys> {
   const publicKey = process.env.VERDEMAR_VAPID_PUBLIC_KEY?.trim();
   const privateKey = process.env.VERDEMAR_VAPID_PRIVATE_KEY?.trim();
   if (publicKey && privateKey) {
-    cachedKeys = { publicKey, privateKey };
-    return cachedKeys;
+    return { publicKey, privateKey };
   }
   if (publicKey || privateKey) {
     throw new Error("Configure as duas chaves VAPID para habilitar as notificações.");
+  }
+
+  const stored = await db.query<{ secret_value: string }>(
+    "SELECT secret_value FROM admin_secrets WHERE secret_name = $1",
+    ["vapid_keys"],
+  );
+  if (stored.rows[0]) {
+    const keys: unknown = JSON.parse(stored.rows[0].secret_value);
+    if (!isVapidKeys(keys)) throw new Error("As chaves VAPID salvas no banco estão inválidas.");
+    return keys;
   }
 
   const configuredPath = process.env.VERDEMAR_VAPID_KEYS_PATH?.trim();
@@ -48,27 +53,37 @@ function getVapidKeys(): VapidKeys {
     ? resolve(configuredPath)
     : resolve(process.cwd(), "data", "verdemar-vapid-keys.json");
   try {
-    cachedKeys = readVapidKeys(keyPath);
-    return cachedKeys;
+    const keys = readVapidKeys(keyPath);
+    await db.query(
+      "INSERT INTO admin_secrets (secret_name, secret_value) VALUES ($1, $2) ON CONFLICT(secret_name) DO NOTHING",
+      ["vapid_keys", JSON.stringify(keys)],
+    );
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const generatedKeys = generateVAPIDKeys();
+    await db.query(
+      "INSERT INTO admin_secrets (secret_name, secret_value) VALUES ($1, $2) ON CONFLICT(secret_name) DO NOTHING",
+      [
+        "vapid_keys",
+        JSON.stringify({
+          publicKey: generatedKeys.publicKey,
+          privateKey: generatedKeys.privateKey,
+        }),
+      ],
+    );
   }
 
-  const generatedKeys = generateVAPIDKeys();
-  const keys = { publicKey: generatedKeys.publicKey, privateKey: generatedKeys.privateKey };
-  mkdirSync(dirname(keyPath), { recursive: true });
-  try {
-    writeFileSync(keyPath, JSON.stringify(keys), { encoding: "utf8", flag: "wx", mode: 0o600 });
-    cachedKeys = keys;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    cachedKeys = readVapidKeys(keyPath);
-  }
-  return cachedKeys;
+  const persisted = await db.query<{ secret_value: string }>(
+    "SELECT secret_value FROM admin_secrets WHERE secret_name = $1",
+    ["vapid_keys"],
+  );
+  const keys: unknown = persisted.rows[0] ? JSON.parse(persisted.rows[0].secret_value) : null;
+  if (!isVapidKeys(keys)) throw new Error("Não foi possível inicializar as chaves VAPID.");
+  return keys;
 }
 
-export function getPushPublicKey(): string {
-  return getVapidKeys().publicKey;
+export async function getPushPublicKey(db: SqlDatabase): Promise<string> {
+  return (await getVapidKeys(db)).publicKey;
 }
 
 export async function savePushSubscription(
@@ -122,7 +137,7 @@ export async function sendNewOrderPush(
   const subscriptions = await listPushSubscriptions(db);
   if (subscriptions.length === 0) return { sent: 0, failed: 0 };
 
-  const vapidKeys = getVapidKeys();
+  const vapidKeys = await getVapidKeys(db);
   setVapidDetails(
     process.env.VERDEMAR_VAPID_SUBJECT?.trim() || "mailto:admin@localhost",
     vapidKeys.publicKey,

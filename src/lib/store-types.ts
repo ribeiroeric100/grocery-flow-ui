@@ -12,6 +12,34 @@ export type StoreDay = (typeof storeDays)[number];
 export type OpeningHours = Record<StoreDay, { open: boolean; opensAt: string; closesAt: string }>;
 export const maxDeliveryFeeCents = 2_147_483_647;
 
+const dayByEnglishName: Record<string, StoreDay> = {
+  Monday: "segunda",
+  Tuesday: "terca",
+  Wednesday: "quarta",
+  Thursday: "quinta",
+  Friday: "sexta",
+  Saturday: "sabado",
+  Sunday: "domingo",
+};
+
+export function isStoreOpenNow(hours: OpeningHours, now = new Date()): boolean {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Sao_Paulo",
+    weekday: "long",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const day = dayByEnglishName[values.weekday ?? ""];
+  const schedule = day ? hours[day] : undefined;
+  if (!schedule?.open) return false;
+  const currentMinutes = Number(values.hour) * 60 + Number(values.minute);
+  const opensAt = Number(schedule.opensAt.slice(0, 2)) * 60 + Number(schedule.opensAt.slice(3));
+  const closesAt = Number(schedule.closesAt.slice(0, 2)) * 60 + Number(schedule.closesAt.slice(3));
+  return currentMinutes >= opensAt && currentMinutes < closesAt;
+}
+
 const weekdayLabels = {
   segunda: "Segunda-feira",
   terca: "Terça-feira",

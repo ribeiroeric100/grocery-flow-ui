@@ -33,6 +33,8 @@ const sqliteSchema = `
     category TEXT NOT NULL,
     unit TEXT NOT NULL,
     stock INTEGER CHECK (stock IS NULL OR stock >= 0),
+    low_stock_threshold INTEGER NOT NULL DEFAULT 10 CHECK (low_stock_threshold >= 0),
+    sold_by_weight INTEGER NOT NULL DEFAULT 0 CHECK (sold_by_weight IN (0, 1)),
     image_url TEXT,
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -78,6 +80,16 @@ const sqliteSchema = `
     auth TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS admin_secrets (
+    secret_name TEXT PRIMARY KEY,
+    secret_value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS order_rate_limits (
+    address_hash TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    request_count INTEGER NOT NULL CHECK (request_count > 0),
+    PRIMARY KEY (address_hash, window_start)
+  );
   CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     order_number TEXT NOT NULL UNIQUE,
@@ -91,6 +103,8 @@ const sqliteSchema = `
     cash_change_mode TEXT CHECK (cash_change_mode IN ('change', 'none')),
     cash_amount_cents INTEGER,
     delivery_method TEXT NOT NULL DEFAULT 'delivery',
+    substitution_preference TEXT NOT NULL DEFAULT 'contact'
+      CHECK (substitution_preference IN ('similar', 'contact', 'remove')),
     delivery_fee_cents INTEGER NOT NULL DEFAULT 0 CHECK (delivery_fee_cents >= 0),
     subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
@@ -106,6 +120,7 @@ const sqliteSchema = `
     product_name TEXT NOT NULL,
     category TEXT,
     unit TEXT NOT NULL,
+    sold_by_weight INTEGER NOT NULL DEFAULT 0 CHECK (sold_by_weight IN (0, 1)),
     quantity INTEGER NOT NULL CHECK (quantity > 0),
     unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
     line_total_cents INTEGER NOT NULL CHECK (line_total_cents >= 0)
@@ -122,6 +137,8 @@ const postgresSchema = [
     category TEXT NOT NULL,
     unit TEXT NOT NULL,
     stock INTEGER CHECK (stock IS NULL OR stock >= 0),
+    low_stock_threshold INTEGER NOT NULL DEFAULT 10 CHECK (low_stock_threshold >= 0),
+    sold_by_weight SMALLINT NOT NULL DEFAULT 0 CHECK (sold_by_weight IN (0, 1)),
     image_url TEXT,
     active SMALLINT NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -167,6 +184,16 @@ const postgresSchema = [
     auth TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS admin_secrets (
+    secret_name TEXT PRIMARY KEY,
+    secret_value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS order_rate_limits (
+    address_hash TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    request_count INTEGER NOT NULL CHECK (request_count > 0),
+    PRIMARY KEY (address_hash, window_start)
+  )`,
   `CREATE TABLE IF NOT EXISTS orders (
     id BIGSERIAL PRIMARY KEY,
     order_number TEXT NOT NULL UNIQUE,
@@ -180,6 +207,8 @@ const postgresSchema = [
     cash_change_mode TEXT CHECK (cash_change_mode IN ('change', 'none')),
     cash_amount_cents INTEGER,
     delivery_method TEXT NOT NULL DEFAULT 'delivery',
+    substitution_preference TEXT NOT NULL DEFAULT 'contact'
+      CHECK (substitution_preference IN ('similar', 'contact', 'remove')),
     delivery_fee_cents INTEGER NOT NULL DEFAULT 0 CHECK (delivery_fee_cents >= 0),
     subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
@@ -195,6 +224,7 @@ const postgresSchema = [
     product_name TEXT NOT NULL,
     category TEXT,
     unit TEXT NOT NULL,
+    sold_by_weight SMALLINT NOT NULL DEFAULT 0 CHECK (sold_by_weight IN (0, 1)),
     quantity INTEGER NOT NULL CHECK (quantity > 0),
     unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
     line_total_cents INTEGER NOT NULL CHECK (line_total_cents >= 0)
@@ -219,12 +249,27 @@ export function initializeSqliteDatabase(db: DatabaseSync): void {
   if (!orderItemColumns.some((column) => column.name === "category")) {
     db.exec("ALTER TABLE order_items ADD COLUMN category TEXT");
   }
+  if (!orderItemColumns.some((column) => column.name === "sold_by_weight")) {
+    db.exec("ALTER TABLE order_items ADD COLUMN sold_by_weight INTEGER NOT NULL DEFAULT 0");
+  }
   const orderColumns = db.prepare("PRAGMA table_info(orders)").all() as { name: string }[];
+  const productColumns = db.prepare("PRAGMA table_info(products)").all() as { name: string }[];
+  if (!productColumns.some((column) => column.name === "low_stock_threshold")) {
+    db.exec("ALTER TABLE products ADD COLUMN low_stock_threshold INTEGER NOT NULL DEFAULT 10");
+  }
+  if (!productColumns.some((column) => column.name === "sold_by_weight")) {
+    db.exec("ALTER TABLE products ADD COLUMN sold_by_weight INTEGER NOT NULL DEFAULT 0");
+  }
   if (!orderColumns.some((column) => column.name === "delivery_method")) {
     db.exec("ALTER TABLE orders ADD COLUMN delivery_method TEXT NOT NULL DEFAULT 'delivery'");
   }
   if (!orderColumns.some((column) => column.name === "delivery_fee_cents")) {
     db.exec("ALTER TABLE orders ADD COLUMN delivery_fee_cents INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!orderColumns.some((column) => column.name === "substitution_preference")) {
+    db.exec(
+      "ALTER TABLE orders ADD COLUMN substitution_preference TEXT NOT NULL DEFAULT 'contact'",
+    );
   }
   const storeSettingsColumns = db.prepare("PRAGMA table_info(store_settings)").all() as {
     name: string;
@@ -373,14 +418,26 @@ class PostgresDatabase implements SqlDatabase {
   private async initialize(): Promise<void> {
     for (const statement of postgresSchema) await this.pool.query(statement);
     await this.pool.query(
+      "ALTER TABLE products ADD COLUMN IF NOT EXISTS low_stock_threshold INTEGER NOT NULL DEFAULT 10",
+    );
+    await this.pool.query(
+      "ALTER TABLE products ADD COLUMN IF NOT EXISTS sold_by_weight SMALLINT NOT NULL DEFAULT 0",
+    );
+    await this.pool.query(
       "ALTER TABLE banners ADD COLUMN IF NOT EXISTS mobile_image_data_url TEXT",
     );
     await this.pool.query("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS category TEXT");
+    await this.pool.query(
+      "ALTER TABLE order_items ADD COLUMN IF NOT EXISTS sold_by_weight SMALLINT NOT NULL DEFAULT 0",
+    );
     await this.pool.query(
       "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_method TEXT NOT NULL DEFAULT 'delivery'",
     );
     await this.pool.query(
       "ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee_cents INTEGER NOT NULL DEFAULT 0",
+    );
+    await this.pool.query(
+      "ALTER TABLE orders ADD COLUMN IF NOT EXISTS substitution_preference TEXT NOT NULL DEFAULT 'contact'",
     );
     await this.pool.query(
       "ALTER TABLE store_settings ADD COLUMN IF NOT EXISTS delivery_fee_cents INTEGER NOT NULL DEFAULT 0",

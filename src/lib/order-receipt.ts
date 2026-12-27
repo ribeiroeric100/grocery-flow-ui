@@ -1,5 +1,6 @@
-import { formatBRL } from "./products";
+import { formatBRL, formatWeightInKg } from "./products";
 import type { PersistedOrder } from "./order-types";
+import { substitutionPreferenceLabels } from "./order-types";
 
 const receiptWidth = 768;
 const contentX = 80;
@@ -158,7 +159,7 @@ export async function createOrderReceiptImage(order: PersistedOrder): Promise<Bl
   const intro = `O pedido ${order.number} foi registrado. Abrimos o WhatsApp para você enviar a mensagem à loja. Depois, volte aqui para conferir os detalhes ou retornar ao site.`;
   const introLines = wrapText(measureContext, intro, introFont, contentWidth);
   const itemRows = order.items.map((item) => ({
-    label: `${item.qty}x ${item.name} (${item.unit})`,
+    label: `${item.soldByWeight ? formatWeightInKg(item.qty) : `${item.qty}x ${item.unit}`} ${item.name}`,
     amount: formatBRL(item.lineTotalCents / 100),
   }));
   const itemLabelWidth = contentWidth - 2 * 30 - 144 - 14;
@@ -183,6 +184,12 @@ export async function createOrderReceiptImage(order: PersistedOrder): Promise<Bl
           ),
         ];
   const customerLines = wrapText(measureContext, order.form.nome, cardFont, contentWidth - 56);
+  const substitutionLines = wrapText(
+    measureContext,
+    `Se faltar um item: ${substitutionPreferenceLabels[order.substitutionPreference ?? "contact"]}`,
+    cardFont,
+    contentWidth - 56,
+  );
   const paymentLabel =
     order.payment === "pix" ? "Pix" : order.payment === "cartao" ? "Cartão na entrega" : "Dinheiro";
   const cashDetails =
@@ -229,7 +236,8 @@ export async function createOrderReceiptImage(order: PersistedOrder): Promise<Bl
   const deliveryHeaderBaseline = deliveryTop + 46;
   const customerBaseline = deliveryTop + 100;
   const addressBaseline = customerBaseline + customerLines.length * 36 + 4;
-  const deliveryHeight = addressBaseline - deliveryTop + addressLines.length * 36 + 28;
+  const substitutionBaseline = addressBaseline + addressLines.length * 36 + 34;
+  const deliveryHeight = substitutionBaseline - deliveryTop + substitutionLines.length * 36 + 24;
 
   const paymentTop = deliveryTop + deliveryHeight + 24;
   const paymentHeaderBaseline = paymentTop + 46;
@@ -355,6 +363,8 @@ export async function createOrderReceiptImage(order: PersistedOrder): Promise<Bl
   drawLines(context, customerLines, contentX + 28, customerBaseline, 36);
   context.fillStyle = colors.muted;
   drawLines(context, addressLines, contentX + 28, addressBaseline, 36);
+  context.fillStyle = colors.muted;
+  drawLines(context, substitutionLines, contentX + 28, substitutionBaseline, 36);
 
   roundedRect(context, contentX, paymentTop, contentWidth, paymentHeight, 38);
   context.fillStyle = colors.card;

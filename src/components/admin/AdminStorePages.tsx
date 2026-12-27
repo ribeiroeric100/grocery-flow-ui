@@ -12,7 +12,11 @@ import {
   setCouponActiveFn,
 } from "@/lib/api/store-management.functions";
 import { changeAdminPinFn } from "@/lib/api/admin-auth.functions";
-import { downloadDatabaseBackupFn, restoreDatabaseBackupFn } from "@/lib/api/admin-data.functions";
+import {
+  downloadDatabaseBackupFn,
+  importOrdersFromBackupFn,
+  restoreDatabaseBackupFn,
+} from "@/lib/api/admin-data.functions";
 import {
   deleteAdminPushSubscriptionFn,
   getAdminPushPublicKeyFn,
@@ -1344,6 +1348,7 @@ function AdminPushSettings() {
 function DatabaseBackup() {
   const [isDownloading, setIsDownloading] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
+  const [isImportingOrders, setIsImportingOrders] = useState(false);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -1388,6 +1393,28 @@ function DatabaseBackup() {
     setRestoreFile(file);
   };
 
+  const readBackupContent = async (): Promise<string> => {
+    if (!restoreFile) throw new Error("Selecione um backup primeiro.");
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () =>
+        reject(reader.error ?? new Error("Não foi possível ler o arquivo de backup."));
+      reader.onload = () => {
+        if (typeof reader.result !== "string") {
+          reject(new Error("O arquivo de backup não pôde ser lido."));
+          return;
+        }
+        const separator = reader.result.indexOf(",");
+        if (separator < 0) {
+          reject(new Error("O arquivo de backup tem um formato inválido."));
+          return;
+        }
+        resolve(reader.result.slice(separator + 1));
+      };
+      reader.readAsDataURL(restoreFile);
+    });
+  };
+
   const restoreBackup = async () => {
     if (!restoreFile) return;
     if (
@@ -1402,24 +1429,7 @@ function DatabaseBackup() {
     setError("");
     setNotice("");
     try {
-      const contentBase64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onerror = () =>
-          reject(reader.error ?? new Error("Não foi possível ler o arquivo de backup."));
-        reader.onload = () => {
-          if (typeof reader.result !== "string") {
-            reject(new Error("O arquivo de backup não pôde ser lido."));
-            return;
-          }
-          const separator = reader.result.indexOf(",");
-          if (separator < 0) {
-            reject(new Error("O arquivo de backup tem um formato inválido."));
-            return;
-          }
-          resolve(reader.result.slice(separator + 1));
-        };
-        reader.readAsDataURL(restoreFile);
-      });
+      const contentBase64 = await readBackupContent();
       const result = await restoreDatabaseBackupFn({ data: { contentBase64 } });
       if (!result.ok) {
         setError("O arquivo não é um backup do sistema válido ou está danificado.");
@@ -1437,13 +1447,44 @@ function DatabaseBackup() {
     }
   };
 
+  const importOrders = async () => {
+    if (!restoreFile) return;
+    if (
+      !window.confirm(
+        "Importar pedidos adicionará pedidos ainda não existentes e não altera produtos, cupons ou configurações. Continuar?",
+      )
+    ) {
+      return;
+    }
+
+    setIsImportingOrders(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await importOrdersFromBackupFn({
+        data: { contentBase64: await readBackupContent() },
+      });
+      if (!result.ok) {
+        setError("O arquivo não é um backup do sistema válido ou está danificado.");
+        return;
+      }
+      setRestoreFile(null);
+      setNotice("Pedidos importados. Pedidos já existentes foram ignorados.");
+    } catch (importError) {
+      console.error("Não foi possível importar os pedidos do backup.", importError);
+      setError("Não foi possível importar os pedidos. Verifique o arquivo e tente novamente.");
+    } finally {
+      setIsImportingOrders(false);
+    }
+  };
+
   return (
     <section className="mt-5 rounded-xl border border-border bg-card p-4 sm:p-5">
       <h2 className="text-lg font-semibold">Backup do sistema</h2>
       <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
         Baixe uma cópia do banco de dados. O arquivo contém dados pessoais de clientes; guarde-o em
-        local protegido. Restaurar um backup substitui todos os dados atuais. As chaves de
-        assinatura push do servidor devem ser preservadas à parte.
+        local protegido. Restaurar substitui os dados atuais do sistema. Importar pedidos adiciona
+        apenas pedidos novos e preserva os demais dados.
       </p>
       {error && (
         <p className="mt-3 text-sm text-destructive" role="alert">
@@ -1482,10 +1523,18 @@ function DatabaseBackup() {
             <button
               type="button"
               onClick={() => void restoreBackup()}
-              disabled={isRestoring}
+              disabled={isRestoring || isImportingOrders}
               className="inline-flex h-11 items-center rounded-lg border border-destructive px-4 text-sm font-semibold text-destructive disabled:opacity-60"
             >
-              {isRestoring ? "Restaurando..." : "Restaurar banco"}
+              {isRestoring ? "Restaurando..." : "Restaurar backup completo"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void importOrders()}
+              disabled={isRestoring || isImportingOrders}
+              className="inline-flex h-11 items-center rounded-lg border border-primary px-4 text-sm font-semibold text-primary disabled:opacity-60"
+            >
+              {isImportingOrders ? "Importando..." : "Importar apenas pedidos"}
             </button>
           </>
         )}
